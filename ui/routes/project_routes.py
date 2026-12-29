@@ -74,6 +74,12 @@ def storyboard(slug):
     return render_template("storyboard.html", **ctx)
 
 
+@project_bp.route("/project/<slug>/sets")
+def sets(slug):
+    ctx = _template_context(slug)
+    return render_template("sets.html", **ctx)
+
+
 @project_bp.route("/project/<slug>/voices")
 def voices(slug):
     ctx = _template_context(slug)

@@ -88,6 +88,8 @@ def build_storyboard_prompt(
     shot: dict,
     character_visuals: dict,
     visual_style: str = "",
+    char_ids_with_loras: set = None,  # accepted but ignored (see below)
+    set_visuals: dict = None,
 ) -> str:
     """
     Build a natural-language storyboard prompt from shot data.
@@ -97,6 +99,21 @@ def build_storyboard_prompt(
         shot: Full shot dict (has cinematic, characters_in_frame, etc.)
         character_visuals: Dict of {char_id: {display_name, visual_tag, costume_default, age, ...}}
         visual_style: Art direction string from world_bible (e.g. "oil painting, warm tones")
+        char_ids_with_loras: Accepted for signature stability but currently
+            ignored. An earlier version of this function stripped visual_tag +
+            costume_default for characters with a trained LoRA, on the theory
+            that the text description would fight the LoRA. In practice the
+            text acts as a secondary anchor that reinforces the LoRA when
+            they agree and only causes visible drift when they disagree
+            (e.g. a mesh-trained LoRA whose baseline outfit diverges from
+            the character's canonical visual_tag). Keeping the injection
+            is the safer default — fix divergence at the source instead.
+        set_visuals: Dict of {set_id: {name, description, lighting, architecture,
+            palette, ...}} keyed by set_id. When shot has ``set_id`` that matches
+            an entry, the set's description is injected as the SETTING anchor.
+            This decouples location consistency from the cinematographer's
+            per-shot freeform prose so backgrounds stay consistent within a
+            scene and vary appropriately across scenes.
 
     Supports costume_override per character in characters_in_frame:
         {"character_id": "kobbi", "costume_override": "dusty workshop attire"}
@@ -113,13 +130,31 @@ def build_storyboard_prompt(
     # 1. Visual style (storyboard medium + scene elements)
     parts.append(style)
 
-    # 2. Character descriptions FIRST — SD3 weights early tokens more heavily,
+    # 2a. Cast-age anchor — derive a per-shot phrase like "Cast: adults aged
+    #     32-42" from each character's age data. Anchors the model to render
+    #     age-accurate faces; without this, character LoRAs trained on mesh
+    #     renders + a fixed common_seed can drift toward youthful features.
+    #     Falls back silently when age data isn't available so this never
+    #     fights legitimate child / mixed-age scenes.
+    age_phrase = _build_cast_age_phrase(shot, character_visuals)
+    if age_phrase:
+        parts.append(age_phrase)
+
+    # 2b. Character descriptions FIRST — SD3 weights early tokens more heavily,
     #    so canonical appearance must come before scene action to avoid
     #    any competing descriptions in the base prompt overriding them.
     char_descs = _build_inline_characters(shot, character_visuals)
     parts.extend(char_descs)
 
-    # 3. Scene action (storyboard_prompt from cinematographer)
+    # 3. Set description (the SETTING anchor — consistent within a scene).
+    #    Injected BEFORE the action so SD3 weights the location tokens early.
+    #    Note: set reference images are NOT used as image-to-image style guides
+    #    (see stability.py:231-234) — they only serve human review in the UI.
+    set_desc = _build_set_description(shot, set_visuals or {})
+    if set_desc:
+        parts.append(set_desc)
+
+    # 4. Scene action (storyboard_prompt from cinematographer)
     #    Inject character names in case the prompt still uses generic refs
     char_names = _get_character_names(shot, character_visuals)
     action = _inject_names_into_action(scene_prompt.rstrip(". "), char_names)
@@ -139,6 +174,110 @@ def build_storyboard_prompt(
     parts.append("Storyboard quality, expressive ink linework, vivid marker color")
 
     return ". ".join(parts)
+
+
+def _build_set_description(shot: dict, set_visuals: dict) -> str:
+    """Look up the shot's set_id in set_visuals and build a SETTING string.
+
+    The SETTING block anchors location consistency: shots that share a set_id
+    produce backgrounds that look like the same place, even when the
+    cinematographer's per-shot prose varies.
+    """
+    if not set_visuals:
+        return ""
+    set_id = shot.get("set_id")
+    if not set_id:
+        return ""
+    s = set_visuals.get(set_id)
+    if not s:
+        return ""
+
+    bits = []
+    desc = (s.get("description") or "").rstrip(". ")
+    if desc:
+        bits.append(desc)
+    lighting = (s.get("lighting") or "").rstrip(". ")
+    if lighting:
+        bits.append(lighting)
+    architecture = (s.get("architecture") or "").rstrip(". ")
+    if architecture:
+        bits.append(architecture)
+    palette = s.get("palette") or []
+    if isinstance(palette, list) and palette:
+        bits.append(f"{', '.join(palette)} palette")
+    if not bits:
+        return ""
+    return "SETTING: " + ". ".join(bits)
+
+
+def build_set_reference_prompt(
+    set_obj: dict,
+    visual_style: str = "",
+    world_context: dict = None,
+) -> str:
+    """
+    Build a prompt for generating a 16:9 environment reference image for a set.
+
+    Mirrors build_character_reference_prompt() but describes a PLACE — no
+    characters, no costume — so the model focuses on architecture, lighting,
+    atmosphere, and prop placement. Used to give the user a visual preview
+    of a set on the Sets page. Set reference images are NOT used as
+    image-to-image style guides for storyboards (that would override
+    shot composition).
+    """
+    if visual_style.strip():
+        style = adapt_style_for_storyboard(visual_style)
+    else:
+        style = STORYBOARD_MEDIUM
+    parts = [style, "Establishing shot of an empty set, no characters, no people"]
+
+    wctx = world_context or {}
+    period = wctx.get("period", "")
+    if period:
+        parts.append(f"{period} setting")
+
+    name = set_obj.get("name") or ""
+    if name:
+        parts.append(name)
+
+    desc = (set_obj.get("description") or "").rstrip(". ")
+    if desc:
+        parts.append(desc)
+
+    architecture = (set_obj.get("architecture") or "").rstrip(". ")
+    if architecture:
+        parts.append(architecture)
+
+    props = set_obj.get("props_present") or []
+    if isinstance(props, list) and props:
+        parts.append(f"Featuring: {', '.join(props)}")
+
+    lighting = (set_obj.get("lighting") or "").rstrip(". ")
+    if lighting:
+        parts.append(lighting)
+
+    palette = set_obj.get("palette") or []
+    if isinstance(palette, list) and palette:
+        parts.append(f"{', '.join(palette)} color palette")
+
+    parts.append(
+        "Wide environmental composition, expressive ink linework, vivid marker color, "
+        "empty set with no people"
+    )
+    return ". ".join(parts)
+
+
+def build_set_reference_negative() -> str:
+    """Negative prompt tuned for empty-set environment references.
+
+    Strongly suppresses humans so the reference shows pure architecture and
+    props — which is what the user needs to verify the set design.
+    """
+    return (
+        "people, person, human, character, figure, crowd, face, portrait, "
+        "photorealistic, 3D render, CGI, watermark, text, logo, signature, "
+        "deformed, low quality, blurry, black and white, monochrome"
+    )
 
 
 def build_character_reference_prompt(
@@ -191,6 +330,62 @@ def build_character_reference_prompt(
     return ". ".join(parts)
 
 
+def build_mesh_reference_prompt(
+    character: dict,
+    world_context: dict = None,
+) -> str:
+    """
+    Build a PHOTOREALISTIC full-body reference prompt for Meshy image-to-3D.
+
+    Deliberately photorealistic (no pen/ink/marker medium) so Meshy has clean
+    skin, fabric, and hair to trace. Framing is full body head-to-toe on a
+    plain white background in A-pose, which gives Meshy clean silhouettes and
+    avoids the pedestal artifact that appears when feet aren't visible.
+    """
+    parts = [
+        "photorealistic full body character portrait",
+        "A-pose, standing straight, arms slightly away from body, symmetric stance",
+        "head to toe visible including feet",
+        "plain white studio background, even soft studio lighting, no harsh shadows",
+    ]
+
+    wctx = world_context or {}
+    period = wctx.get("period", "")
+    if period:
+        parts.append(f"{period} setting")
+
+    visual_tag = character.get("visual_tag", "")
+    if visual_tag:
+        parts.append(visual_tag)
+
+    physical = character.get("description", {}).get("physical_appearance", "")
+    if physical:
+        parts.append(physical.rstrip(". "))
+
+    costume = character.get("costume_default", "")
+    if costume:
+        parts.append(f"wearing {costume}")
+    elif wctx.get("clothing_by_class"):
+        parts.append(f"wearing period-appropriate {period} clothing")
+
+    parts.append(
+        "detailed fabric texture, realistic skin, realistic hair, "
+        "neutral expression, facing camera, single character, no pedestal, no frame"
+    )
+    return ". ".join(parts)
+
+
+def build_mesh_reference_negative() -> str:
+    """Negative prompt tuned to keep Meshy input clean (no stylization)."""
+    return (
+        "pen and ink, drawing, sketch, illustration, cartoon, anime, painting, "
+        "watercolor, marker, concept art, line art, stylized, 2d, "
+        "pedestal, statue base, frame, vignette, border, "
+        "cropped, out of frame, missing feet, low quality, blurry, "
+        "extra limbs, deformed, nudity, multiple people, text, watermark"
+    )
+
+
 def build_negative_prompt(gender_negatives: str = "") -> str:
     """
     Standard negative prompt for storyboard generation.
@@ -207,7 +402,9 @@ def build_negative_prompt(gender_negatives: str = "") -> str:
         "morbid, malformed, fused fingers, too many fingers, long neck, "
         "character reference sheet, character turnaround, multiple views, "
         "t-pose, a-pose, white background, black and white, monochrome, "
-        "modern clothing, contemporary objects, plastic, rubber"
+        "modern clothing, contemporary objects, plastic, rubber, "
+        "shirtless, bare chest, bare-chested, barechested, topless, "
+        "nude torso, exposed chest, muscular shirtless man"
     )
     if gender_negatives:
         return f"{gender_negatives}, {base}"
@@ -281,6 +478,98 @@ def gender_negative_terms(
     if genders == {"f"}:
         return _gender_negatives_for("f")
     return ""
+
+
+# ── Cast-age inference ────────────────────────────────────────
+
+_AGE_YEAR_OLD_RE = re.compile(r'(\d{1,3})[\s-]*year[\s-]*old', re.IGNORECASE)
+_AGE_AGED_RE = re.compile(r'\baged?\s+(\d{1,3})\b', re.IGNORECASE)
+
+
+def _extract_age(visual: dict) -> Optional[int]:
+    """Pull an integer age from a character_visuals entry.
+
+    Tries in order:
+      1. ``age`` field (int or stringified int)
+      2. ``description.age`` field (int or stringified int)
+      3. ``visual_tag`` regex for ``NN-year-old`` or ``aged NN``
+
+    Returns ``None`` when no age can be inferred — caller should treat that
+    as "skip this character" rather than guess.
+    """
+    for source in (visual.get("age"), visual.get("description", {}).get("age") if isinstance(visual.get("description"), dict) else None):
+        if isinstance(source, int):
+            return source
+        if isinstance(source, str):
+            m = re.search(r'\d{1,3}', source)
+            if m:
+                return int(m.group())
+    tag = visual.get("visual_tag", "") or ""
+    m = _AGE_YEAR_OLD_RE.search(tag)
+    if m:
+        return int(m.group(1))
+    m = _AGE_AGED_RE.search(tag)
+    if m:
+        return int(m.group(1))
+    return None
+
+
+def _build_cast_age_phrase(shot: dict, character_visuals: dict) -> str:
+    """Compose a per-shot age qualifier from characters_in_frame.
+
+    The output is a short token-frugal phrase like:
+      - "Cast: adult aged 35, age-accurate features"
+      - "Cast: adults aged 32-42, age-accurate features"
+      - "Cast: child"
+      - "Cast: teenager and adults aged 35-42"
+      - "" (when nobody is in frame, or no ages available)
+
+    The phrase is autonomous: it derives entirely from character data, so a
+    new chapter that introduces a child character produces a "child" phrase
+    automatically without any world-bible or prompt edits.
+    """
+    if not character_visuals:
+        return ""
+
+    ages: list[int] = []
+    for entry in shot.get("characters_in_frame", []):
+        cid = entry.get("character_id", "").lower() if isinstance(entry, dict) else str(entry).lower()
+        if not cid:
+            continue
+        vis = character_visuals.get(cid)
+        if not vis:
+            continue
+        age = _extract_age(vis)
+        if age is not None:
+            ages.append(age)
+
+    if not ages:
+        return ""
+
+    children = [a for a in ages if a < 13]
+    teens = [a for a in ages if 13 <= a <= 17]
+    adults = [a for a in ages if a >= 18]
+
+    bits: list[str] = []
+    if adults:
+        if len(adults) == 1 or min(adults) == max(adults):
+            bits.append(f"adult aged {min(adults)}")
+        else:
+            bits.append(f"adults aged {min(adults)}-{max(adults)}")
+    if teens:
+        bits.append("teenager" if len(teens) == 1 else "teenagers")
+    if children:
+        bits.append("child" if len(children) == 1 else "children")
+
+    if not bits:
+        return ""
+
+    # Only append the "age-accurate features" anchor when adults are present —
+    # that's where LoRA + fixed-seed drift toward youth tends to bite. When
+    # the cast is genuinely young (child / teen scene) the anchor would push
+    # the model the wrong direction.
+    suffix = ", age-accurate features" if adults and not (children or teens) else ""
+    return "Cast: " + " and ".join(bits) + suffix
 
 
 # ── Character helpers ─────────────────────────────────────────

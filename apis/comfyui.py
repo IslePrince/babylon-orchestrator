@@ -270,26 +270,60 @@ class ComfyUIClient:
         seed: int,
         denoise: float = 0.7,
         prefix: str = "babylon_styled",
+        lora_configs: list = None,
     ) -> dict:
         """
         Build an SDXL img2img workflow using VAEEncode.
         style_image_name: filename as returned by POST /upload/image.
         denoise: 0.0 = pure copy, 1.0 = ignore input entirely.
+
+        lora_configs: optional list of {file, weight, trigger_word} dicts.
+        Applies LoRAs by chaining LoraLoader nodes between the checkpoint
+        and the CLIP/KSampler consumers — useful for anchoring character
+        identity during stylization passes.
         """
-        return {
+        lora_configs = lora_configs or []
+
+        # Chain LoraLoader nodes. Start from the checkpoint's model + clip
+        # outputs and pass them through each LoRA. The final (model, clip)
+        # pair is what CLIPTextEncode + KSampler consume.
+        workflow = {
             "1": {
                 "class_type": "CheckpointLoaderSimple",
                 "inputs": {"ckpt_name": self.checkpoint},
                 "_meta": {"title": "Load Checkpoint"},
             },
+        }
+
+        model_ref = ["1", 0]
+        clip_ref = ["1", 1]
+
+        for idx, cfg in enumerate(lora_configs):
+            node_id = f"lora_{idx}"
+            weight = float(cfg.get("weight", 0.3))
+            workflow[node_id] = {
+                "class_type": "LoraLoader",
+                "inputs": {
+                    "lora_name": cfg["file"],
+                    "strength_model": weight,
+                    "strength_clip": weight,
+                    "model": model_ref,
+                    "clip": clip_ref,
+                },
+                "_meta": {"title": f"LoRA {cfg['file']} @ {weight:.2f}"},
+            }
+            model_ref = [node_id, 0]
+            clip_ref = [node_id, 1]
+
+        workflow.update({
             "2": {
                 "class_type": "CLIPTextEncode",
-                "inputs": {"text": prompt, "clip": ["1", 1]},
+                "inputs": {"text": prompt, "clip": clip_ref},
                 "_meta": {"title": "Positive Prompt"},
             },
             "3": {
                 "class_type": "CLIPTextEncode",
-                "inputs": {"text": negative_prompt, "clip": ["1", 1]},
+                "inputs": {"text": negative_prompt, "clip": clip_ref},
                 "_meta": {"title": "Negative Prompt"},
             },
             "10": {
@@ -314,7 +348,7 @@ class ComfyUIClient:
                     "sampler_name": SDXL_DEFAULTS["sampler_name"],
                     "scheduler": SDXL_DEFAULTS["scheduler"],
                     "denoise": denoise,
-                    "model": ["1", 0],
+                    "model": model_ref,
                     "positive": ["2", 0],
                     "negative": ["3", 0],
                     "latent_image": ["11", 0],
@@ -334,7 +368,9 @@ class ComfyUIClient:
                 },
                 "_meta": {"title": "Save Image"},
             },
-        }
+        })
+
+        return workflow
 
     def _build_ipadapter_workflow(
         self,
@@ -676,6 +712,253 @@ class ComfyUIClient:
             seed=seed,
         )
 
+    def _build_img2img_controlnet_workflow(
+        self,
+        prompt: str,
+        negative_prompt: str,
+        input_image_name: str,
+        width: int,
+        height: int,
+        seed: int,
+        denoise: float = 0.9,
+        controlnet_name: str = "controlnet_union_sdxl.safetensors",
+        controlnet_strength: float = 0.85,
+        canny_low: float = 0.25,
+        canny_high: float = 0.65,
+        prefix: str = "babylon_cn",
+        lora_configs: list = None,
+    ) -> dict:
+        """
+        img2img + Canny ControlNet workflow. Preserves composition from
+        input image via edge constraint, allowing high denoise for full
+        stylization without losing hands/outfits/character count.
+
+        denoise: 0.9 works because ControlNet locks edges
+        controlnet_strength: 0.85 = strong edge lock, 1.0 = hard lock
+        canny_low/high: edge detection thresholds (0.0-1.0)
+        """
+        lora_configs = lora_configs or []
+
+        workflow = {
+            "1": {
+                "class_type": "CheckpointLoaderSimple",
+                "inputs": {"ckpt_name": self.checkpoint},
+                "_meta": {"title": "Load Checkpoint"},
+            },
+        }
+
+        model_ref = ["1", 0]
+        clip_ref = ["1", 1]
+
+        # Chain optional LoRAs
+        for idx, cfg in enumerate(lora_configs):
+            node_id = f"lora_{idx}"
+            w = float(cfg.get("weight", 0.3))
+            workflow[node_id] = {
+                "class_type": "LoraLoader",
+                "inputs": {
+                    "lora_name": cfg["file"],
+                    "strength_model": w,
+                    "strength_clip": w,
+                    "model": model_ref,
+                    "clip": clip_ref,
+                },
+                "_meta": {"title": f"LoRA {cfg['file']} @ {w:.2f}"},
+            }
+            model_ref = [node_id, 0]
+            clip_ref = [node_id, 1]
+
+        workflow.update({
+            "pos": {
+                "class_type": "CLIPTextEncode",
+                "inputs": {"text": prompt, "clip": clip_ref},
+                "_meta": {"title": "Positive Prompt"},
+            },
+            "neg": {
+                "class_type": "CLIPTextEncode",
+                "inputs": {"text": negative_prompt, "clip": clip_ref},
+                "_meta": {"title": "Negative Prompt"},
+            },
+            "img_load": {
+                "class_type": "LoadImage",
+                "inputs": {"image": input_image_name},
+                "_meta": {"title": "Pass A Input"},
+            },
+            "canny": {
+                "class_type": "Canny",
+                "inputs": {
+                    "image": ["img_load", 0],
+                    "low_threshold": canny_low,
+                    "high_threshold": canny_high,
+                },
+                "_meta": {"title": "Canny Edge Detection"},
+            },
+            "cn_load": {
+                "class_type": "ControlNetLoader",
+                "inputs": {"control_net_name": controlnet_name},
+                "_meta": {"title": "Load ControlNet Union"},
+            },
+            "cn_apply": {
+                "class_type": "ControlNetApplyAdvanced",
+                "inputs": {
+                    "positive": ["pos", 0],
+                    "negative": ["neg", 0],
+                    "control_net": ["cn_load", 0],
+                    "image": ["canny", 0],
+                    "strength": controlnet_strength,
+                    "start_percent": 0.0,
+                    "end_percent": 1.0,
+                },
+                "_meta": {"title": "Apply Canny ControlNet"},
+            },
+            "vae_enc": {
+                "class_type": "VAEEncode",
+                "inputs": {
+                    "pixels": ["img_load", 0],
+                    "vae": ["1", 2],
+                },
+                "_meta": {"title": "VAE Encode Pass A"},
+            },
+            "sampler": {
+                "class_type": "KSampler",
+                "inputs": {
+                    "seed": seed,
+                    "steps": SDXL_DEFAULTS["steps"],
+                    "cfg": SDXL_DEFAULTS["cfg"],
+                    "sampler_name": SDXL_DEFAULTS["sampler_name"],
+                    "scheduler": SDXL_DEFAULTS["scheduler"],
+                    "denoise": denoise,
+                    "model": model_ref,
+                    "positive": ["cn_apply", 0],
+                    "negative": ["cn_apply", 1],
+                    "latent_image": ["vae_enc", 0],
+                },
+                "_meta": {"title": "KSampler"},
+            },
+            "vae_dec": {
+                "class_type": "VAEDecode",
+                "inputs": {"samples": ["sampler", 0], "vae": ["1", 2]},
+                "_meta": {"title": "VAE Decode"},
+            },
+            "save": {
+                "class_type": "SaveImage",
+                "inputs": {
+                    "filename_prefix": prefix,
+                    "images": ["vae_dec", 0],
+                },
+                "_meta": {"title": "Save Image"},
+            },
+        })
+
+        return workflow
+
+    def generate_img2img_controlnet(
+        self,
+        prompt: str,
+        input_image_path: str,
+        output_path: str,
+        denoise: float = 0.9,
+        controlnet_strength: float = 0.85,
+        canny_low: float = 0.25,
+        canny_high: float = 0.65,
+        width: int = 1344,
+        height: int = 768,
+        negative_prompt: str = None,
+        seed: int = None,
+        lora_configs: list = None,
+        controlnet_name: str = "controlnet_union_sdxl.safetensors",
+    ) -> dict:
+        """
+        img2img with Canny ControlNet — composition/anatomy locked from
+        input edges, high denoise for full restyling. Use for Pass B
+        stylization pass where you need dramatic aesthetic change without
+        drift in character/hands/outfits/setting.
+        """
+        from .prompt_builder import build_negative_prompt, inject_trigger_words
+
+        neg = negative_prompt or build_negative_prompt()
+        seed = seed if seed is not None else random.randint(0, 2**31)
+        w, h = self._snap_resolution(width, height)
+
+        if lora_configs:
+            prompt = inject_trigger_words(prompt, lora_configs)
+
+        input_name = self._upload_image(input_image_path)
+        workflow = self._build_img2img_controlnet_workflow(
+            prompt=prompt,
+            negative_prompt=neg,
+            input_image_name=input_name,
+            width=w,
+            height=h,
+            seed=seed,
+            denoise=denoise,
+            controlnet_name=controlnet_name,
+            controlnet_strength=controlnet_strength,
+            canny_low=canny_low,
+            canny_high=canny_high,
+            prefix=f"babylon_cn_{int(time.time())}",
+            lora_configs=lora_configs,
+        )
+
+        result = self._generate(workflow, output_path)
+        result["denoise"] = denoise
+        result["controlnet_strength"] = controlnet_strength
+        return result
+
+    def generate_img2img(
+        self,
+        prompt: str,
+        input_image_path: str,
+        output_path: str,
+        denoise: float = 0.55,
+        width: int = 1344,
+        height: int = 768,
+        negative_prompt: str = None,
+        seed: int = None,
+        lora_configs: list = None,
+    ) -> dict:
+        """
+        Pure img2img: preserve composition of input_image, apply new prompt.
+        Use for post-production stylization passes where we want to restyle
+        an existing render WITHOUT re-composing from scratch.
+
+        denoise: 0.0 = pure copy, 1.0 = ignore input. 0.4-0.6 is the sweet
+        spot for "same composition, new style."
+
+        lora_configs: optional list of LoRA dicts (same shape as
+        generate_storyboard_with_loras). Use a LOW weight (~0.3) to anchor
+        character identity during stylization without reintroducing the
+        LoRA's native aesthetic. Trigger words are auto-injected into the
+        prompt so the LoRA actually activates.
+        """
+        from .prompt_builder import build_negative_prompt, inject_trigger_words
+
+        neg = negative_prompt or build_negative_prompt()
+        seed = seed if seed is not None else random.randint(0, 2**31)
+        w, h = self._snap_resolution(width, height)
+
+        if lora_configs:
+            prompt = inject_trigger_words(prompt, lora_configs)
+
+        style_name = self._upload_image(input_image_path)
+        workflow = self._build_img2img_workflow(
+            prompt=prompt,
+            negative_prompt=neg,
+            style_image_name=style_name,
+            width=w,
+            height=h,
+            seed=seed,
+            denoise=denoise,
+            prefix=f"babylon_i2i_{int(time.time())}",
+            lora_configs=lora_configs,
+        )
+
+        result = self._generate(workflow, output_path)
+        result["denoise"] = denoise
+        if lora_configs:
+            result["loras_used"] = [c["file"] for c in lora_configs]
+        return result
+
     def generate_with_style_guide(
         self,
         prompt: str,
@@ -770,6 +1053,7 @@ class ComfyUIClient:
         force: bool = False,
         character_loras: dict = None,
         common_seed: int = None,
+        set_visuals: dict = None,
     ) -> list:
         """
         Generate storyboard images for a list of shot dicts.
@@ -834,10 +1118,26 @@ class ComfyUIClient:
                 })
                 continue
 
+            # Determine which LoRAs apply to this shot first — the prompt
+            # builder needs to know so it can skip visual_tag injection for
+            # LoRA-backed characters (injecting a text description fights
+            # the LoRA and causes visual drift across shots).
+            shot_loras = self._get_shot_loras(shot, character_loras)
+            lora_char_ids = {
+                cid.lower() for cid in (character_loras or {}).keys()
+                if any(
+                    (e.get("character_id", "").lower() if isinstance(e, dict) else str(e).lower()) == cid.lower()
+                    for e in shot.get("characters_in_frame", [])
+                )
+            }
+
             # Build enriched prompt with visual style + character descriptions
+            # + set description (set_id lookup anchors the SETTING for consistency).
             from .prompt_builder import build_storyboard_prompt
             prompt = build_storyboard_prompt(
-                prompt, shot, character_visuals, self._visual_style
+                prompt, shot, character_visuals, self._visual_style,
+                char_ids_with_loras=lora_char_ids,
+                set_visuals=set_visuals,
             )
 
             image_ref = storyboard_cfg.get("image_ref", "")
@@ -856,9 +1156,6 @@ class ComfyUIClient:
                     "cost_usd": 0,
                 })
                 continue
-
-            # Determine which LoRAs apply to this shot
-            shot_loras = self._get_shot_loras(shot, character_loras)
 
             print(f"  [{i+1}/{len(shots)}] {shot_id}")
             if shot_loras:

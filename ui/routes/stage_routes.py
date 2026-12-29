@@ -46,6 +46,7 @@ STAGE_MAP = {
     "characters":       "stages.pipeline:CharacterStage",
     "character_sheets": "stages.character_sheets:CharacterSheetStage",
     "lora_training":    "stages.character_sheets:LoRATrainingStage",
+    "set_designer":     "stages.set_designer:SetDesignerStage",
     "cinematographer":  "stages.pipeline:CinematographerStage",
     "storyboard":       "stages.pipeline:StoryboardStage",
     "voice_recording":  "stages.pipeline:VoiceRecordingStage",
@@ -53,10 +54,14 @@ STAGE_MAP = {
     "audio_score":      "stages.pipeline:AudioScoreStage",
     "preview_video":    "stages.pipeline:PreviewVideoStage",
     "diversify_storyboards": "stages.pipeline:DiversifyStoryboardsStage",
+    "stylize_storyboards":   "stages.pipeline:StylizeStoryboardsStage",
+    "chapter_video":         "stages.pipeline:ChapterVideoStage",
     "assets":           "stages.pipeline:AssetManifestStage",
     "props_staging":    "stages.pipeline:PropsAndStagingStage",
     "meshes":           "stages.mesh_animation:MeshStage",
     "animate":          "stages.mesh_animation:AnimationStage",
+    "character_mesh":   "stages.mesh_animation:NamedCharacterMeshStage",
+    "mesh_renders":     "stages.mesh_animation:MeshRenderStage",
 }
 
 # Auto-advance transition table: current_stage -> next_stage
@@ -69,14 +74,18 @@ AUTO_ADVANCE_TRANSITIONS = {
     "lora_training": None,         # Manual — user decides when to train LoRAs
     "voice_recording": None,       # Manual: user reviews recordings in screenplay review
     # screenplay_review: UI-only, no stage class
+    "set_designer": None,           # Manual: gate sets_to_cinematographer
     "cinematographer": "storyboard",
     "storyboard": None,            # Manual: user does editing room
+    "stylize_storyboards": None,   # Manual — post-production Pass B
     # editing_room: UI-only, no stage class
     "sound_fx": "audio_score",
     "audio_score": None,           # Gate: sound_to_assets
     "assets": None,                # Gate: sound_to_assets
     "meshes": "animate",
     "animate": None,               # Gate: assets_to_scene
+    "character_mesh": None,        # Manual per-character iteration
+    "mesh_renders": None,          # Manual — user retrains LoRA afterwards
 }
 
 
@@ -153,12 +162,22 @@ def run_stage(slug):
             run_kwargs["character_id"] = data["character_id"]
         if data.get("force"):
             run_kwargs["force"] = True
+        if stage_name == "lora_training" and data.get("training_subdir"):
+            run_kwargs["training_subdir"] = data["training_subdir"]
     elif stage_name in ("screenplay", "voice_recording", "sound_fx", "audio_score"):
         run_kwargs["chapter_id"] = data.get("chapter_id")
+    elif stage_name == "set_designer":
+        run_kwargs["chapter_id"] = data.get("chapter_id")
+        if data.get("force"):
+            run_kwargs["force"] = True
     elif stage_name == "storyboard":
         run_kwargs["chapter_id"] = data.get("chapter_id")
         if data.get("force"):
             run_kwargs["force"] = True
+        if data.get("realistic_mode"):
+            run_kwargs["realistic_mode"] = True
+        if data.get("style_override"):
+            run_kwargs["style_override"] = data["style_override"]
     elif stage_name == "cinematographer":
         run_kwargs["chapter_id"] = data.get("chapter_id")
         if data.get("scene_id"):
@@ -174,6 +193,24 @@ def run_stage(slug):
             run_kwargs["character_id"] = data["character_id"]
         if data.get("chapter_id"):
             run_kwargs["chapter_id"] = data["chapter_id"]
+    elif stage_name == "character_mesh":
+        if not data.get("character_id"):
+            return jsonify({"error": "character_id is required for character_mesh"}), 400
+        run_kwargs["character_id"] = data["character_id"]
+        if data.get("detail_level"):
+            run_kwargs["detail_level"] = data["detail_level"]
+        if data.get("source"):
+            run_kwargs["source"] = data["source"]
+    elif stage_name == "mesh_renders":
+        if not data.get("character_id"):
+            return jsonify({"error": "character_id is required for mesh_renders"}), 400
+        run_kwargs["character_id"] = data["character_id"]
+        if data.get("image_size"):
+            run_kwargs["image_size"] = int(data["image_size"])
+        if data.get("azimuths"):
+            run_kwargs["azimuths"] = data["azimuths"]
+        if data.get("framings"):
+            run_kwargs["framings"] = data["framings"]
     elif stage_name == "preview_video":
         # Either shot_id (single) or chapter_id (batch), plus optional
         # orientation ("horizontal"/"vertical"/"both"), force, seed.
@@ -193,6 +230,20 @@ def run_stage(slug):
             run_kwargs["shot_id"] = data["shot_id"]
         if data.get("force"):
             run_kwargs["force"] = True
+    elif stage_name == "stylize_storyboards":
+        run_kwargs["chapter_id"] = data.get("chapter_id")
+        if data.get("shot_id"):
+            run_kwargs["shot_id"] = data["shot_id"]
+        if data.get("denoise") is not None:
+            run_kwargs["denoise"] = float(data["denoise"])
+        if data.get("force"):
+            run_kwargs["force"] = True
+    elif stage_name == "chapter_video":
+        run_kwargs["chapter_id"] = data.get("chapter_id")
+        if data.get("width"):
+            run_kwargs["width"] = int(data["width"])
+        if data.get("height"):
+            run_kwargs["height"] = int(data["height"])
 
     def _run():
         logger.info(f"[{job_id}] Starting stage '{stage_name}' for project '{slug}'")

@@ -48,7 +48,7 @@ const Dashboard = {
   },
 
   // Stages that require a chapter_id to be selected
-  _chapterRequiredStages: ['screenplay', 'cinematographer', 'storyboard', 'voice_recording', 'sound_fx', 'audio_score'],
+  _chapterRequiredStages: ['screenplay', 'set_designer', 'cinematographer', 'storyboard', 'voice_recording', 'sound_fx', 'audio_score'],
 
   async runStage() {
     const stage = document.getElementById('stage-select').value;
@@ -70,11 +70,13 @@ const Dashboard = {
         return;
       }
       const forceSeq = document.getElementById('stage-force') && document.getElementById('stage-force').checked;
+      const realisticSeq = document.getElementById('stage-realistic') && document.getElementById('stage-realistic').checked;
       App.showToast(`Running ${stage} for ${chapters.length} chapters sequentially...`, 'info');
       for (const ch of chapters) {
         try {
           const seqOpts = { chapter_id: ch.chapter_id, dry_run: dryRun };
           if (stage === 'storyboard' && forceSeq) seqOpts.force = true;
+          if (stage === 'storyboard' && realisticSeq) seqOpts.realistic_mode = true;
           await StageRunner.run(stage, seqOpts);
         } catch (e) {
           // Continue to next chapter on failure
@@ -84,11 +86,13 @@ const Dashboard = {
     }
 
     const forceRegen = document.getElementById('stage-force') && document.getElementById('stage-force').checked;
+    const realistic = document.getElementById('stage-realistic') && document.getElementById('stage-realistic').checked;
 
     const opts = { dry_run: dryRun };
     if (chapterId) opts.chapter_id = chapterId;
     if (stage === 'ingest' && sourcePath) opts.source = sourcePath;
-    if (['storyboard', 'character_sheets'].includes(stage) && forceRegen) opts.force = true;
+    if (['storyboard', 'character_sheets', 'stylize_storyboards', 'diversify_storyboards'].includes(stage) && forceRegen) opts.force = true;
+    if (stage === 'storyboard' && realistic) opts.realistic_mode = true;
 
     StageRunner.run(stage, opts).catch(() => {});
   },
@@ -102,7 +106,10 @@ const Dashboard = {
     if (sourceInput) sourceInput.classList.toggle('hidden', stage !== 'ingest');
     if (chapterSelect) chapterSelect.classList.toggle('hidden', noChapterStages.includes(stage));
     const forceLabel = document.getElementById('stage-force-label');
-    if (forceLabel) forceLabel.classList.toggle('hidden', !['storyboard', 'character_sheets'].includes(stage));
+    if (forceLabel) forceLabel.classList.toggle('hidden',
+      !['storyboard', 'character_sheets', 'stylize_storyboards', 'diversify_storyboards', 'set_designer'].includes(stage));
+    const realisticLabel = document.getElementById('stage-realistic-label');
+    if (realisticLabel) realisticLabel.classList.toggle('hidden', stage !== 'storyboard');
   },
 
   // ----------------------------------------------------------------
@@ -116,6 +123,7 @@ const Dashboard = {
     const stages = [
       'ingest', 'world_bible', 'screenplay', 'characters', 'character_sheets',
       'voice_recording', 'screenplay_review',
+      'set_designer',
       'cinematographer', 'storyboard',
       'editing_room', 'sound_fx', 'audio_score', 'asset_manifest',
       'mesh_generation', 'animation', 'scene_assembly',
@@ -127,6 +135,7 @@ const Dashboard = {
     const gates = status.gates || {};
     const gatePositions = {
       'screenplay_to_voice_recording': { after: 'character_sheets' },
+      'sets_to_cinematographer': { after: 'set_designer' },
       'cut_to_sound': { after: 'editing_room' },
       'sound_to_assets': { after: 'audio_score' },
       'assets_to_scene': { after: 'animation' },
@@ -139,6 +148,7 @@ const Dashboard = {
       'screenplay': 'screenplay', 'characters': 'characters',
       'character_sheets': 'characters',
       'voice_recording': 'voices', 'screenplay_review': 'screenplay-review',
+      'set_designer': 'sets',
       'cinematographer': 'storyboard', 'storyboard': 'storyboard',
       'editing_room': 'editing-room', 'sound_fx': 'editing-room',
       'audio_score': 'editing-room',

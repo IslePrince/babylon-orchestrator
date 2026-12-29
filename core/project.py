@@ -81,6 +81,22 @@ class Project:
     def load_recordings(self, chapter_id: str) -> dict:
         return self._load(self._path("audio", chapter_id, "recordings.json"))
 
+    def load_sets(self, chapter_id: str) -> dict:
+        sets_path = self._path("chapters", chapter_id, "sets.json")
+        if not sets_path.exists():
+            return {"chapter_id": chapter_id, "sets": []}
+        return self._load(sets_path)
+
+    def load_set(self, chapter_id: str, set_id: str) -> Optional[dict]:
+        data = self.load_sets(chapter_id)
+        for s in data.get("sets", []):
+            if s.get("set_id") == set_id:
+                return s
+        return None
+
+    def set_reference_path(self, chapter_id: str, set_id: str) -> Path:
+        return self._path("chapters", chapter_id, "sets", set_id, "reference.png")
+
     def load_background_types(self) -> dict:
         index_path = self._path("characters", "background_types", "_index.json")
         if not index_path.exists():
@@ -117,6 +133,23 @@ class Project:
 
     def save_recordings(self, chapter_id: str, data: dict):
         self._save(self._path("audio", chapter_id, "recordings.json"), data)
+
+    def save_sets(self, chapter_id: str, data: dict):
+        self._save(self._path("chapters", chapter_id, "sets.json"), data)
+
+    def save_set(self, chapter_id: str, set_id: str, set_data: dict):
+        """Upsert a single set entry inside sets.json."""
+        existing = self.load_sets(chapter_id)
+        sets = existing.get("sets", [])
+        for i, s in enumerate(sets):
+            if s.get("set_id") == set_id:
+                sets[i] = set_data
+                break
+        else:
+            sets.append(set_data)
+        existing["sets"] = sets
+        existing.setdefault("chapter_id", chapter_id)
+        self.save_sets(chapter_id, existing)
 
     # ------------------------------------------------------------------
     # Notes writers (versioned markdown)

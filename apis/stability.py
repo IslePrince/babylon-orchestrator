@@ -131,6 +131,29 @@ class StabilityClient(BaseAPIClient):
             negative_prompt=negative_prompt,
         )
 
+    def generate_set_reference(
+        self,
+        prompt: str,
+        output_path: str,
+        negative_prompt: str = None,
+    ) -> dict:
+        """Generate a 16:9 environment reference image for a set.
+
+        Uses the widescreen aspect because sets are typically rendered
+        as landscape/environment plates, not portraits. Defaults to
+        ``build_set_reference_negative()`` which strongly suppresses
+        humans so the reference shows only architecture and props.
+        """
+        from .prompt_builder import build_set_reference_negative
+        negative_prompt = negative_prompt or build_set_reference_negative()
+        return self.generate_storyboard(
+            prompt=prompt,
+            output_path=output_path,
+            width=1024,
+            height=576,
+            negative_prompt=negative_prompt,
+        )
+
     def generate_with_style_guide(
         self,
         prompt: str,
@@ -225,6 +248,7 @@ class StabilityClient(BaseAPIClient):
         character_visuals: dict = None,
         visual_style: str = "",
         force: bool = False,
+        set_visuals: dict = None,
     ) -> list:
         """
         Generate storyboard images for a list of shot dicts.
@@ -259,8 +283,12 @@ class StabilityClient(BaseAPIClient):
                 continue
 
             # Build enriched prompt with visual style + character descriptions
+            # + set description (set_id lookup anchors the SETTING for consistency).
             from .prompt_builder import build_storyboard_prompt
-            prompt = build_storyboard_prompt(prompt, shot, character_visuals, self._visual_style)
+            prompt = build_storyboard_prompt(
+                prompt, shot, character_visuals, self._visual_style,
+                set_visuals=set_visuals,
+            )
 
             image_ref = storyboard_cfg.get("image_ref", "")
             if not image_ref:

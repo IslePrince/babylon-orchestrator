@@ -778,6 +778,15 @@ const Characters = {
           </div>
         </div>
 
+        <!-- 3D Mesh Section (Meshy) -->
+        <div id="mesh-section" class="mt-6 pt-4 border-t border-gray-800">
+          <div class="flex items-center justify-between mb-3">
+            <h4 class="text-xs font-semibold text-gray-500 uppercase">3D Mesh (Meshy)</h4>
+            <div id="mesh-status-badge" class="text-xs text-gray-600">Checking...</div>
+          </div>
+          <div id="mesh-status-panel" class="text-xs text-gray-600">Loading status...</div>
+        </div>
+
         <!-- LoRA Training Section -->
         <div id="lora-section" class="mt-6 pt-4 border-t border-gray-800">
           <div class="flex items-center justify-between mb-3">
@@ -798,9 +807,511 @@ const Characters = {
       </div>
     `;
 
-    // Load training images and LoRA status asynchronously
+    // Load training images, LoRA status, and 3D mesh status asynchronously
     Characters._loadTrainingImages(cid);
     Characters._loadLoraStatus(cid);
+    Characters._loadMeshStatus(cid);
+  },
+
+  // ── 3D Mesh (Meshy) ──
+
+  async _loadMeshStatus(characterId) {
+    const panel = document.getElementById('mesh-status-panel');
+    const badge = document.getElementById('mesh-status-badge');
+    if (!panel) return;
+
+    try {
+      const s = await App.api('GET', `/api/${Characters.slug}/character/${characterId}/mesh-status`);
+
+      if (badge) {
+        if (s.exists) {
+          badge.innerHTML = '<span class="badge" style="background:rgba(16,185,129,0.15);color:#34d399;border-color:rgba(16,185,129,0.3)">Generated</span>';
+        } else if (s.has_visual_tag) {
+          badge.innerHTML = '<span class="badge badge-draft">Not generated</span>';
+        } else {
+          badge.innerHTML = '<span class="text-xs text-gray-600">Needs visual tag</span>';
+        }
+      }
+
+      let html = '';
+
+      // Mesh Reference (photorealistic, for Meshy image-to-3D) — always shown
+      const mrExists = !!s.has_mesh_reference_image;
+      const mrUrl = mrExists
+        ? `/api/${Characters.slug}/character/${characterId}/mesh-reference-image?t=${Date.now()}`
+        : null;
+      html += `
+        <div class="mb-4 p-3 rounded border border-gray-700/60 bg-gray-900/40">
+          <div class="flex items-start gap-3">
+            <div class="flex-shrink-0 w-24 h-40 rounded overflow-hidden bg-gray-800 border border-gray-700/50 flex items-center justify-center">
+              ${mrExists
+                ? `<img src="${mrUrl}" alt="mesh reference" class="w-full h-full object-cover" />`
+                : `<span class="text-xs text-gray-600 text-center px-2">No mesh reference</span>`}
+            </div>
+            <div class="flex-1 min-w-0">
+              <div class="text-xs font-semibold text-gray-400 mb-1">Mesh Reference Image</div>
+              <div class="text-xs text-gray-500 leading-relaxed mb-2">
+                Photorealistic full-body portrait for Meshy image-to-3D. Separate from the pen-and-ink storyboard reference — Meshy traces this literally, so realism and full head-to-toe framing matter here.
+                ${s.has_reference_image && !mrExists
+                  ? '<span class="text-yellow-500 block mt-1">Storyboard reference.png will be used as fallback, but results will look stylized.</span>'
+                  : ''}
+              </div>
+              <button onclick="Characters.generateMeshReference('${App.escapeHtml(characterId)}', ${mrExists})"
+                      id="gen-mesh-ref-btn"
+                      class="${mrExists ? 'bg-amber-700 hover:bg-amber-600' : 'bg-babylon-600 hover:bg-babylon-500'} text-white text-xs px-3 py-1 rounded transition-colors">
+                ${mrExists ? 'Regenerate Reference' : 'Generate Mesh Reference'}
+              </button>
+            </div>
+          </div>
+        </div>
+      `;
+
+      if (s.exists) {
+        const meshUrl = `/api/${Characters.slug}/character/${characterId}/mesh-file?t=${Date.now()}`;
+        html += `
+          <div class="mb-3 rounded overflow-hidden bg-gray-900 border border-gray-700" style="height: 360px;">
+            <model-viewer
+              src="${meshUrl}"
+              alt="3D mesh for ${App.escapeHtml(characterId)}"
+              camera-controls
+              auto-rotate
+              shadow-intensity="1"
+              environment-image="neutral"
+              style="width: 100%; height: 100%; background: #0b1020;"
+            ></model-viewer>
+          </div>
+          <div class="grid grid-cols-3 gap-3 mb-3">
+            <div class="p-2 bg-gray-800/50 rounded border border-gray-700/50">
+              <div class="text-xs text-gray-500 mb-1">Mesh File</div>
+              <div class="text-sm text-gray-200">mesh.glb (${s.size_mb} MB)</div>
+            </div>
+            <div class="p-2 bg-gray-800/50 rounded border border-gray-700/50">
+              <div class="text-xs text-gray-500 mb-1">Detail Level</div>
+              <div class="text-sm text-gray-200">${App.escapeHtml(s.detail_level || '—')}</div>
+            </div>
+            <div class="p-2 bg-gray-800/50 rounded border border-gray-700/50">
+              <div class="text-xs text-gray-500 mb-1">Source</div>
+              <div class="text-sm text-gray-200">${s.source === 'image' ? 'Image-to-3D' : 'Text-to-3D'}</div>
+            </div>
+            ${s.generated_at ? `
+              <div class="col-span-3 p-2 bg-gray-800/50 rounded border border-gray-700/50">
+                <div class="text-xs text-gray-500 mb-1">Generated</div>
+                <div class="text-sm text-gray-300">${new Date(s.generated_at).toLocaleString()}${s.cost_usd != null ? ` &middot; $${Number(s.cost_usd).toFixed(2)}` : ''}</div>
+              </div>` : ''}
+            ${s.prompt ? `
+              <div class="col-span-3 p-2 bg-gray-800/50 rounded border border-gray-700/50">
+                <div class="text-xs text-gray-500 mb-1">Prompt (text-to-3D)</div>
+                <div class="text-xs text-gray-400 leading-relaxed">${App.escapeHtml(s.prompt)}</div>
+              </div>` : ''}
+            ${s.texture_prompt ? `
+              <div class="col-span-3 p-2 bg-gray-800/50 rounded border border-gray-700/50">
+                <div class="text-xs text-gray-500 mb-1">Texture Prompt (image-to-3D)</div>
+                <div class="text-xs text-gray-400 leading-relaxed">${App.escapeHtml(s.texture_prompt)}</div>
+              </div>` : ''}
+          </div>
+        `;
+      } else if (!s.has_visual_tag) {
+        html += `<div class="text-xs text-gray-500 mb-3">Generate a visual tag for this character first.</div>`;
+      } else {
+        html += `<div class="text-xs text-gray-500 mb-3">No mesh yet. Meshy will build a T-pose from the visual tag + default costume (≈2-4 min, ~$0.50 at hero detail).</div>`;
+      }
+
+      html += '<div class="flex items-center gap-2">';
+      if (s.has_visual_tag) {
+        const label = s.exists ? 'Regenerate Mesh' : 'Generate Mesh';
+        const cls = s.exists
+          ? 'bg-amber-700 hover:bg-amber-600'
+          : 'bg-babylon-600 hover:bg-babylon-500';
+        html += `<button onclick="Characters.generateMesh('${App.escapeHtml(characterId)}', ${s.exists})"
+                         id="gen-mesh-btn"
+                         class="${cls} text-white text-xs px-4 py-1.5 rounded transition-colors">
+          ${label}
+        </button>`;
+        html += `<span class="text-xs text-gray-500">Hero detail, GLB output</span>`;
+      } else {
+        html += `<span class="text-xs text-gray-500">Add a visual tag first</span>`;
+      }
+      html += '</div>';
+
+      // Mesh Renders block — shown once the mesh itself exists
+      if (s.exists) {
+        const rcount = s.mesh_renders_count || 0;
+        const renderedLabel = s.mesh_renders_rendered_at
+          ? `${rcount} images &middot; ${new Date(s.mesh_renders_rendered_at).toLocaleString()}`
+          : 'Not rendered';
+        html += `
+          <div class="mt-5 pt-4 border-t border-gray-800">
+            <div class="flex items-center justify-between mb-2">
+              <h5 class="text-xs font-semibold text-gray-500 uppercase">Mesh Renders (LoRA Training Data)</h5>
+              <span class="text-xs text-gray-500">${renderedLabel}</span>
+            </div>
+            <div class="text-xs text-gray-500 leading-relaxed mb-2">
+              Offscreen-renders this mesh from multiple camera angles into a kohya dataset at <code class="text-gray-400">mesh_training_images/</code>. The resulting images guarantee consistent outfit and anatomy across views. Retrain the character's LoRA on these for visual consistency in every storyboard.
+            </div>
+            <div class="flex items-center gap-2 flex-wrap">
+              <button onclick="Characters.renderMesh('${App.escapeHtml(characterId)}', ${rcount > 0})"
+                      id="render-mesh-btn"
+                      class="${rcount > 0 ? 'bg-amber-700 hover:bg-amber-600' : 'bg-babylon-600 hover:bg-babylon-500'} text-white text-xs px-4 py-1.5 rounded transition-colors">
+                ${rcount > 0 ? 'Re-render Multi-Angle' : 'Render Multi-Angle'}
+              </button>
+              ${rcount > 0 ? `
+                <button onclick="Characters.retrainFromMesh('${App.escapeHtml(characterId)}')"
+                        id="retrain-mesh-lora-btn"
+                        class="bg-purple-700 hover:bg-purple-600 text-white text-xs px-4 py-1.5 rounded transition-colors">
+                  Retrain LoRA from Mesh Renders
+                </button>
+                <button onclick="Characters._toggleMeshRendersGallery('${App.escapeHtml(characterId)}')"
+                        class="text-xs text-babylon-400 hover:text-babylon-300 underline">
+                  Preview renders
+                </button>` : ''}
+            </div>
+            <div id="mesh-renders-gallery" class="mt-3 hidden"></div>
+          </div>
+        `;
+      }
+
+      panel.innerHTML = html;
+
+    } catch (e) {
+      panel.innerHTML = '<div class="text-gray-600 text-xs">Could not load mesh status</div>';
+    }
+  },
+
+  async generateMeshReference(characterId, isRegen) {
+    App.openModal(`
+      <h3 class="text-base font-semibold text-gray-100 mb-3">
+        ${isRegen ? 'Regenerate' : 'Generate'} Mesh Reference &mdash; ${App.escapeHtml(characterId)}
+      </h3>
+      <p class="text-sm text-gray-400 mb-3">
+        Generates a photorealistic full-body A-pose portrait via ComfyUI (free, local GPU). The character's LoRA is applied automatically if deployed, so the image reinforces their established likeness before Meshy traces it.
+      </p>
+      <div class="mb-4">
+        <label class="text-xs text-gray-500 uppercase mb-1 block">Feedback / Adjustments (optional)</label>
+        <input id="mesh-ref-feedback" type="text" placeholder="e.g., stronger beard, ensure feet visible"
+               class="w-full bg-gray-800 border border-gray-700 rounded p-2 text-sm text-gray-200 focus:outline-none focus:ring-1 focus:ring-babylon-500" />
+      </div>
+      <div class="flex justify-end gap-2">
+        <button onclick="App.closeModal()" class="text-sm text-gray-400 hover:text-gray-200 px-3 py-1">Cancel</button>
+        <button onclick="Characters._doGenerateMeshReference('${App.escapeHtml(characterId)}')"
+                id="mesh-ref-confirm-btn"
+                class="${isRegen ? 'bg-amber-700 hover:bg-amber-600' : 'bg-babylon-600 hover:bg-babylon-500'} text-white text-sm px-4 py-1.5 rounded transition-colors">
+          ${isRegen ? 'Regenerate (Free)' : 'Generate (Free)'}
+        </button>
+      </div>
+    `);
+  },
+
+  async _doGenerateMeshReference(characterId) {
+    const fbEl = document.getElementById('mesh-ref-feedback');
+    const feedback = fbEl ? fbEl.value.trim() : '';
+    const btn = document.getElementById('mesh-ref-confirm-btn');
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = 'Generating...';
+    }
+
+    try {
+      const res = await App.api('POST', `/api/${Characters.slug}/character/${characterId}/generate-mesh-reference`, {
+        feedback: feedback || undefined,
+      });
+      App.closeModal();
+      const loraNote = res.used_lora ? ` (LoRA applied: ${res.lora_file})` : ' (no LoRA)';
+      App.showToast(`Mesh reference generated${loraNote}`, 'success');
+      Characters._loadMeshStatus(characterId);
+    } catch (e) {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = 'Generate (Free)';
+      }
+    }
+  },
+
+  async generateMesh(characterId, isRegen) {
+    const msg = isRegen
+      ? 'Regenerate the 3D mesh via Meshy? This overwrites the existing mesh.glb. Takes 2-5 minutes.'
+      : 'Generate a 3D mesh via Meshy. Image-to-3D uses the reference portrait; text-to-3D uses visual_tag + costume. Takes 2-5 minutes.';
+
+    // Check whether a reference.png exists — if not, disable image-to-3D
+    let hasReference = false;
+    try {
+      const s = await App.api('GET', `/api/${Characters.slug}/character/${characterId}/mesh-status`);
+      hasReference = !!s.has_reference_image;
+    } catch (e) { /* ignore — fallback to text */ }
+
+    App.openModal(`
+      <h3 class="text-base font-semibold text-gray-100 mb-3">
+        ${isRegen ? 'Regenerate' : 'Generate'} 3D Mesh &mdash; ${App.escapeHtml(characterId)}
+      </h3>
+      <p class="text-sm text-gray-400 mb-3">${msg}</p>
+      <div class="mb-3">
+        <label class="text-xs text-gray-500 uppercase mb-1 block">Source</label>
+        <select id="mesh-source" class="w-full bg-gray-800 border border-gray-700 rounded p-2 text-sm text-gray-200">
+          <option value="image" ${hasReference ? 'selected' : 'disabled'}>Image-to-3D — uses reference.png${hasReference ? '' : ' (no reference image)'}</option>
+          <option value="text" ${hasReference ? '' : 'selected'}>Text-to-3D — uses visual_tag + costume_default</option>
+        </select>
+      </div>
+      <div class="mb-4">
+        <label class="text-xs text-gray-500 uppercase mb-1 block">Detail Level</label>
+        <select id="mesh-detail" class="w-full bg-gray-800 border border-gray-700 rounded p-2 text-sm text-gray-200">
+          <option value="hero" selected>Hero — up to 30k polys, 2K textures (~$0.50)</option>
+          <option value="medium">Medium — 20k polys, 1K textures (~$0.25)</option>
+          <option value="low">Low — 10k polys, 512 textures (~$0.10)</option>
+        </select>
+      </div>
+      <div class="flex justify-end gap-2">
+        <button onclick="App.closeModal()" class="text-sm text-gray-400 hover:text-gray-200 px-3 py-1">Cancel</button>
+        <button onclick="Characters._doGenerateMesh('${App.escapeHtml(characterId)}')"
+                id="mesh-gen-confirm-btn"
+                class="${isRegen ? 'bg-amber-700 hover:bg-amber-600' : 'bg-babylon-600 hover:bg-babylon-500'} text-white text-sm px-4 py-1.5 rounded transition-colors">
+          ${isRegen ? 'Regenerate' : 'Generate'}
+        </button>
+      </div>
+    `);
+  },
+
+  async _doGenerateMesh(characterId) {
+    const sel = document.getElementById('mesh-detail');
+    const srcSel = document.getElementById('mesh-source');
+    const detailLevel = sel ? sel.value : 'hero';
+    const source = srcSel ? srcSel.value : 'text';
+    const btn = document.getElementById('mesh-gen-confirm-btn');
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = 'Starting...';
+    }
+
+    try {
+      const res = await App.api('POST', `/api/${Characters.slug}/stages/run`, {
+        stage: 'character_mesh',
+        character_id: characterId,
+        detail_level: detailLevel,
+        source: source,
+      });
+      App.closeModal();
+      App.showToast(`Meshy job started (${res.job_id}). This takes 2-4 min.`, 'success');
+
+      const genBtn = document.getElementById('gen-mesh-btn');
+      if (genBtn) {
+        genBtn.disabled = true;
+        genBtn.innerHTML = '<span class="animate-pulse">Generating...</span>';
+        genBtn.className = 'bg-gray-700 text-gray-400 text-xs px-4 py-1.5 rounded cursor-not-allowed';
+      }
+
+      Characters._watchMeshJob(res.job_id, characterId);
+    } catch (e) {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = 'Generate';
+      }
+    }
+  },
+
+  // ── Multi-angle mesh renders ──
+
+  async renderMesh(characterId, isRerender) {
+    App.openModal(`
+      <h3 class="text-base font-semibold text-gray-100 mb-3">
+        ${isRerender ? 'Re-render' : 'Render'} Mesh Multi-Angle &mdash; ${App.escapeHtml(characterId)}
+      </h3>
+      <p class="text-sm text-gray-400 mb-3">
+        Offscreen-renders the mesh into a kohya-ready training dataset. Takes &lt;30 seconds, free (local OpenGL).
+        ${isRerender ? ' This will overwrite the existing mesh_training_images folder.' : ''}
+      </p>
+      <div class="mb-3">
+        <label class="text-xs text-gray-500 uppercase mb-1 block">Image Size</label>
+        <select id="render-size" class="w-full bg-gray-800 border border-gray-700 rounded p-2 text-sm text-gray-200">
+          <option value="1024" selected>1024×1024 (SDXL-native, recommended)</option>
+          <option value="768">768×768 (faster)</option>
+          <option value="512">512×512 (quick preview)</option>
+        </select>
+      </div>
+      <div class="mb-4">
+        <label class="text-xs text-gray-500 uppercase mb-1 block">Angle Density</label>
+        <select id="render-angles" class="w-full bg-gray-800 border border-gray-700 rounded p-2 text-sm text-gray-200">
+          <option value="8" selected>8 angles per framing × 3 framings = 24 images</option>
+          <option value="12">12 angles × 3 framings = 36 images</option>
+          <option value="4">4 angles × 3 framings = 12 images (quick test)</option>
+        </select>
+      </div>
+      <div class="flex justify-end gap-2">
+        <button onclick="App.closeModal()" class="text-sm text-gray-400 hover:text-gray-200 px-3 py-1">Cancel</button>
+        <button onclick="Characters._doRenderMesh('${App.escapeHtml(characterId)}')"
+                id="render-mesh-confirm-btn"
+                class="${isRerender ? 'bg-amber-700 hover:bg-amber-600' : 'bg-babylon-600 hover:bg-babylon-500'} text-white text-sm px-4 py-1.5 rounded transition-colors">
+          ${isRerender ? 'Re-render' : 'Render'} (Free)
+        </button>
+      </div>
+    `);
+  },
+
+  async _doRenderMesh(characterId) {
+    const sizeSel = document.getElementById('render-size');
+    const angleSel = document.getElementById('render-angles');
+    const image_size = sizeSel ? parseInt(sizeSel.value, 10) : 1024;
+    const angleCount = angleSel ? parseInt(angleSel.value, 10) : 8;
+    const step = 360 / angleCount;
+    const azimuths = Array.from({ length: angleCount }, (_, i) => Math.round(i * step));
+
+    const btn = document.getElementById('render-mesh-confirm-btn');
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = 'Starting...';
+    }
+
+    try {
+      const res = await App.api('POST', `/api/${Characters.slug}/stages/run`, {
+        stage: 'mesh_renders',
+        character_id: characterId,
+        image_size: image_size,
+        azimuths: azimuths,
+      });
+      App.closeModal();
+      App.showToast(`Render started (${res.job_id}).`, 'success');
+      const renderBtn = document.getElementById('render-mesh-btn');
+      if (renderBtn) {
+        renderBtn.disabled = true;
+        renderBtn.innerHTML = '<span class="animate-pulse">Rendering...</span>';
+        renderBtn.className = 'bg-gray-700 text-gray-400 text-xs px-4 py-1.5 rounded cursor-not-allowed';
+      }
+      Characters._watchRenderJob(res.job_id, characterId);
+    } catch (e) {
+      if (btn) { btn.disabled = false; btn.textContent = 'Render'; }
+    }
+  },
+
+  _watchRenderJob(jobId, characterId) {
+    const evtSource = new EventSource(`/api/stream/${jobId}`);
+    evtSource.onmessage = (event) => {
+      try {
+        const data = JSON.parse(event.data);
+        if (data.heartbeat) return;
+        const btn = document.getElementById('render-mesh-btn');
+        if (btn && data.progress !== undefined) {
+          const msg = data.message ? data.message : `Rendering... ${data.progress}%`;
+          btn.innerHTML = `<span class="animate-pulse">${App.escapeHtml(msg)} (${data.progress}%)</span>`;
+        }
+        if (data.done) {
+          evtSource.close();
+          if (data.status === 'complete') {
+            App.showToast(`Rendered ${data.result?.count || '?'} images`, 'success');
+          } else {
+            App.showToast(`Render failed: ${data.error || 'unknown'}`, 'error');
+          }
+          Characters._loadMeshStatus(characterId);
+        }
+      } catch (e) { /* ignore */ }
+    };
+    evtSource.onerror = () => { evtSource.close(); Characters._loadMeshStatus(characterId); };
+  },
+
+  async _toggleMeshRendersGallery(characterId) {
+    const gallery = document.getElementById('mesh-renders-gallery');
+    if (!gallery) return;
+    if (!gallery.classList.contains('hidden') && gallery.dataset.loaded === characterId) {
+      gallery.classList.add('hidden');
+      return;
+    }
+    gallery.classList.remove('hidden');
+    gallery.innerHTML = '<div class="skeleton h-24 w-full"></div>';
+    try {
+      const images = await App.api('GET', `/api/${Characters.slug}/character/${characterId}/mesh-renders`);
+      if (!images.length) {
+        gallery.innerHTML = '<div class="text-xs text-gray-600">No renders yet.</div>';
+        return;
+      }
+      gallery.dataset.loaded = characterId;
+      gallery.innerHTML = `
+        <div class="grid grid-cols-6 md:grid-cols-8 lg:grid-cols-10 gap-2">
+          ${images.map(img => `
+            <div class="aspect-square rounded overflow-hidden bg-gray-800 border border-gray-700/50">
+              <img src="/api/${Characters.slug}/character/${characterId}/mesh-render/${img.filename}"
+                   alt="${App.escapeHtml(img.label)}"
+                   title="${App.escapeHtml(img.label)}"
+                   class="w-full h-full object-cover" loading="lazy" />
+            </div>
+          `).join('')}
+        </div>
+      `;
+    } catch (e) {
+      gallery.innerHTML = '<div class="text-xs text-red-400">Failed to load renders.</div>';
+    }
+  },
+
+  async retrainFromMesh(characterId) {
+    App.openModal(`
+      <h3 class="text-base font-semibold text-gray-100 mb-3">
+        Retrain LoRA from Mesh Renders &mdash; ${App.escapeHtml(characterId)}
+      </h3>
+      <p class="text-sm text-gray-400 mb-3">
+        Trains a new LoRA using only the multi-angle mesh renders in <code class="text-gray-300">mesh_training_images/</code>. The resulting LoRA locks in the mesh's outfit and anatomy across every storyboard. Overwrites the current LoRA.
+      </p>
+      <div class="text-xs text-gray-500 mb-4">
+        15-30 minutes on local GPU. No other GPU-heavy tasks should be running.
+      </div>
+      <div class="flex justify-end gap-2">
+        <button onclick="App.closeModal()" class="text-sm text-gray-400 hover:text-gray-200 px-3 py-1">Cancel</button>
+        <button onclick="Characters._doRetrainFromMesh('${App.escapeHtml(characterId)}')"
+                id="retrain-mesh-confirm-btn"
+                class="bg-purple-700 hover:bg-purple-600 text-white text-sm px-4 py-1.5 rounded transition-colors">
+          Retrain (Free / Local GPU)
+        </button>
+      </div>
+    `);
+  },
+
+  async _doRetrainFromMesh(characterId) {
+    const btn = document.getElementById('retrain-mesh-confirm-btn');
+    if (btn) { btn.disabled = true; btn.textContent = 'Starting...'; }
+    try {
+      const res = await App.api('POST', `/api/${Characters.slug}/stages/run`, {
+        stage: 'lora_training',
+        character_id: characterId,
+        training_subdir: 'mesh_training_images',
+        force: true,
+      });
+      App.closeModal();
+      App.showToast(`LoRA retraining started (${res.job_id}). 15-30 min.`, 'success');
+      const retrainBtn = document.getElementById('retrain-mesh-lora-btn');
+      if (retrainBtn) {
+        retrainBtn.disabled = true;
+        retrainBtn.innerHTML = '<span class="animate-pulse">Training...</span>';
+        retrainBtn.className = 'bg-gray-700 text-gray-400 text-xs px-4 py-1.5 rounded cursor-not-allowed';
+      }
+      Characters._watchTrainingJob(res.job_id, characterId);
+    } catch (e) {
+      if (btn) { btn.disabled = false; btn.textContent = 'Retrain'; }
+    }
+  },
+
+  _watchMeshJob(jobId, characterId) {
+    const evtSource = new EventSource(`/api/stream/${jobId}`);
+    evtSource.onmessage = (event) => {
+      try {
+        const data = JSON.parse(event.data);
+        if (data.heartbeat) return;
+
+        const genBtn = document.getElementById('gen-mesh-btn');
+        if (genBtn && data.progress !== undefined) {
+          const msg = data.message ? data.message : `Generating... ${data.progress}%`;
+          genBtn.innerHTML = `<span class="animate-pulse">${App.escapeHtml(msg)} (${data.progress}%)</span>`;
+        }
+
+        if (data.done) {
+          evtSource.close();
+          if (data.status === 'complete') {
+            App.showToast('3D mesh generated!', 'success');
+          } else {
+            App.showToast(`Mesh generation failed: ${data.error || 'unknown error'}`, 'error');
+          }
+          Characters._loadMeshStatus(characterId);
+          Characters.init(Characters.slug);
+        }
+      } catch (e) { /* ignore parse errors */ }
+    };
+    evtSource.onerror = () => {
+      evtSource.close();
+      Characters._loadMeshStatus(characterId);
+    };
   },
 
   // ── LoRA training ──

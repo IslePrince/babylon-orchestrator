@@ -352,6 +352,7 @@ class LoRATrainingStage:
         dry_run: bool = False,
         progress_callback=None,
         force: bool = False,
+        training_subdir: str = "training_images",
     ) -> dict:
         """
         Train LoRA(s) for character(s).
@@ -361,6 +362,10 @@ class LoRATrainingStage:
             dry_run: Preview training config without running.
             progress_callback: Optional (pct, msg, cost) callback.
             force: Retrain even if a LoRA already exists and is deployed.
+            training_subdir: Which folder under characters/<id>/ to use for
+                training images. Default is "training_images" (AI-generated
+                character sheets). Set to "mesh_training_images" to train from
+                multi-angle mesh renders for outfit/anatomy consistency.
         """
         # LoRA training pegs the GPU for tens of minutes. Serialize
         # against storyboard / preview video / other LoRA runs.
@@ -373,10 +378,12 @@ class LoRATrainingStage:
                 return self._run_locked(
                     character_id=character_id, dry_run=dry_run,
                     progress_callback=progress_callback, force=force,
+                    training_subdir=training_subdir,
                 )
         return self._run_locked(
             character_id=character_id, dry_run=dry_run,
             progress_callback=progress_callback, force=force,
+            training_subdir=training_subdir,
         )
 
     def _run_locked(
@@ -385,6 +392,7 @@ class LoRATrainingStage:
         dry_run: bool = False,
         progress_callback=None,
         force: bool = False,
+        training_subdir: str = "training_images",
     ) -> dict:
         def _progress(pct, msg, cost=0.0):
             if progress_callback:
@@ -464,11 +472,11 @@ class LoRATrainingStage:
                 continue
 
             training_dir = self.project._path(
-                "characters", cid, "training_images"
+                "characters", cid, training_subdir
             )
             if not training_dir.exists():
-                print(f"  [SKIP] {cid}: No training images. "
-                      f"Run character-sheets stage first.")
+                print(f"  [SKIP] {cid}: No images in "
+                      f"characters/{cid}/{training_subdir}/")
                 continue
 
             images = list(training_dir.glob("*.png"))
@@ -632,6 +640,17 @@ class LoRATrainingStage:
             # kohya_ss requires this subdirectory structure.
             dataset_dir = lora_dir / "dataset"
             repeat_dir = dataset_dir / f"10_{t['trigger_word']}"
+            # IMPORTANT: wipe prior contents so we don't co-train on stale
+            # images from a previous run. Without this, retraining with a
+            # different training_subdir silently merges the old set and the
+            # new set — e.g. mesh renders + original character sheets —
+            # and the LoRA drifts back toward the old look.
+            if repeat_dir.exists():
+                for stale in list(repeat_dir.glob("*.png")) + list(repeat_dir.glob("*.txt")) + list(repeat_dir.glob("*.npz")):
+                    try:
+                        stale.unlink()
+                    except OSError:
+                        pass
             repeat_dir.mkdir(parents=True, exist_ok=True)
 
             training_images_dir = Path(t["training_dir"])

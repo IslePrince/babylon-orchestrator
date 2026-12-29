@@ -20,8 +20,11 @@
         <option value="character_sheets">Character Sheets (LoRA)</option>
         <option value="lora_training">LoRA Training</option>
         <option value="voice_recording">Voice Recording</option>
+        <option value="set_designer">Set Designer</option>
         <option value="cinematographer">Cinematographer</option>
-        <option value="storyboard">Storyboard</option>
+        <option value="storyboard">Storyboard (Pass A)</option>
+        <option value="stylize_storyboards">Stylize Storyboards (Pass B)</option>
+        <option value="diversify_storyboards">Diversify Storyboards</option>
         <option value="sound_fx">Sound FX</option>
         <option value="audio_score">Audio Score</option>
         <option value="assets">Asset Manifest</option>
@@ -40,6 +43,10 @@
       <label id="stage-force-label" class="flex items-center gap-1.5 text-xs text-gray-400 cursor-pointer hidden">
         <input type="checkbox" id="stage-force" class="rounded bg-gray-800 border-gray-600 text-babylon-500 focus:ring-babylon-500">
         Force regen
+      </label>
+      <label id="stage-realistic-label" class="flex items-center gap-1.5 text-xs text-gray-400 cursor-pointer hidden" title="Generate photorealistic Pass A output. Run stylize_storyboards afterwards to apply the project's pen-and-ink (or other) visual_style.">
+        <input type="checkbox" id="stage-realistic" class="rounded bg-gray-800 border-gray-600 text-babylon-500 focus:ring-babylon-500">
+        Realistic (Pass A)
       </label>
       <button onclick="Dashboard.runStage()"
               class="px-3 py-1.5 bg-babylon-600 hover:bg-babylon-500 text-white text-sm rounded transition-colors">

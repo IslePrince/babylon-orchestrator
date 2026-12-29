@@ -1,0 +1,49 @@
+{% extends "base.html" %}
+{% block title %}Sets — Babylon Studio{% endblock %}
+
+{% block content %}
+<div id="sets-root">
+
+  <div class="flex items-center justify-between mb-6">
+    <div>
+      <h2 class="text-lg font-semibold text-gray-100">Sets</h2>
+      <p class="text-xs text-gray-500 mt-1">
+        Reusable locations per chapter. The cinematographer assigns each shot a <code class="text-babylon-300">set_id</code> so backgrounds stay consistent within scenes.
+      </p>
+    </div>
+    <div class="flex items-center gap-3">
+      <select id="sets-chapter-select"
+              onchange="Sets.selectChapter(this.value)"
+              class="bg-gray-800 border border-gray-700 rounded px-2 py-1.5 text-sm text-gray-200 focus:outline-none focus:ring-1 focus:ring-babylon-500">
+        <option value="">All chapters</option>
+      </select>
+      <button id="sets-design-btn"
+              onclick="Sets.runDesigner()"
+              class="hidden bg-babylon-600 hover:bg-babylon-500 text-white text-xs px-3 py-1.5 rounded transition-colors whitespace-nowrap">
+        Design Sets
+      </button>
+    </div>
+  </div>
+
+  <div id="sets-empty" class="hidden text-center py-12">
+    <div class="text-gray-600 text-lg mb-2">No sets yet for this chapter</div>
+    <div class="text-gray-700 text-sm mb-4">
+      Run the Set Designer stage to generate a coherent set list for this chapter, then review and edit before locking in shots.
+    </div>
+    <button onclick="Sets.runDesigner()"
+            class="bg-babylon-600 hover:bg-babylon-500 text-white text-sm px-4 py-2 rounded transition-colors">
+      Design Sets
+    </button>
+  </div>
+
+  <div id="sets-grid" class="space-y-8"></div>
+
+</div>
+{% endblock %}
+
+{% block page_scripts %}
+<script src="{{ url_for('static', filename='js/sets.js') }}"></script>
+<script>
+  document.addEventListener('DOMContentLoaded', () => Sets.init('{{ slug }}'));
+</script>
+{% endblock %}

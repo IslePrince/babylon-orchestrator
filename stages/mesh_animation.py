@@ -232,6 +232,287 @@ class MeshStage:
         return round(total, 2)
 
 
+class NamedCharacterMeshStage:
+    """
+    Generates a T-pose 3D mesh for a named character from Meshy, using
+    visual_tag + costume_default as the prompt. Writes to
+    characters/<id>/mesh/mesh.glb and records the job in character.json.
+
+    No gate required — this is iterative concepting per character, driven
+    from the Characters UI. Budget check still applies.
+    """
+
+    def __init__(self, project: Project):
+        self.project = project
+        self.costs = CostManager(project)
+
+    def run(
+        self,
+        character_id: str,
+        detail_level: str = "hero",
+        source: str = "text",
+        dry_run: bool = False,
+        progress_callback=None
+    ) -> dict:
+        def _progress(pct, msg, cost=0.0):
+            if progress_callback:
+                progress_callback(pct, msg, cost)
+
+        print(f"\n{'-'*55}")
+        print(f"  STAGE: Named Character Mesh ({character_id}, source={source})")
+        print(f"{'-'*55}")
+
+        _progress(5, f"Loading character {character_id}...")
+
+        try:
+            character = self.project.load_character(character_id)
+        except FileNotFoundError:
+            raise RuntimeError(f"Character not found: {character_id}")
+
+        if not (character.get("visual_tag") or "").strip():
+            raise RuntimeError(
+                f"Character '{character_id}' has no visual_tag — "
+                f"generate one before building a mesh."
+            )
+
+        if source == "image":
+            # Prefer the photorealistic mesh_reference.png (clean silhouette,
+            # solid background, A-pose, head-to-toe) over the pen-and-ink
+            # storyboard reference.png — the latter confuses Meshy with
+            # stylized linework and partial framing.
+            mesh_ref = self.project._path(
+                "characters", character_id, "mesh_reference.png"
+            )
+            storyboard_ref = self.project._path(
+                "characters", character_id, "reference.png"
+            )
+            if mesh_ref.exists():
+                ref_path = mesh_ref
+                reference_kind = "mesh_reference"
+            elif storyboard_ref.exists():
+                ref_path = storyboard_ref
+                reference_kind = "storyboard_reference"
+                print(
+                    f"  [WARN] Using pen-and-ink reference.png for Meshy — "
+                    f"generate a photorealistic mesh_reference.png for better results."
+                )
+            else:
+                raise RuntimeError(
+                    f"No reference image for '{character_id}'. "
+                    f"Generate a mesh reference image before using image-to-3D."
+                )
+
+        est_cost = MeshyClient.COST_MESH.get(detail_level, 0.50)
+        print(f"  Estimate: ${est_cost:.2f} ({detail_level})")
+
+        if dry_run:
+            _progress(100, f"Dry run — would spend ${est_cost:.2f}", 0.0)
+            return {"status": "dry_run", "character_id": character_id,
+                    "estimated_usd": est_cost, "source": source}
+
+        self.costs.check_budget("meshy", est_cost)
+        _progress(10, f"Submitting Meshy job for {character_id}...")
+
+        output_dir = str(
+            self.project._path("characters", character_id, "mesh")
+        )
+
+        with MeshyClient() as meshy:
+            if source == "image":
+                result = meshy.generate_named_character_mesh_from_image(
+                    character=character,
+                    reference_image_path=str(ref_path),
+                    output_dir=output_dir,
+                    detail_level=detail_level,
+                    output_format="glb",
+                    progress_callback=lambda pct, msg: _progress(pct, msg, 0.0),
+                )
+            else:
+                result = meshy.generate_named_character_mesh(
+                    character=character,
+                    output_dir=output_dir,
+                    detail_level=detail_level,
+                    output_format="glb",
+                    progress_callback=lambda pct, msg: _progress(pct, msg, 0.0),
+                )
+
+        self.costs.record(
+            "meshy", result["cost_usd"], "mesh_generation",
+            f"Named character mesh ({source}): {character_id}",
+            entity_id=character_id
+        )
+
+        mesh_meta = {
+            "file": f"characters/{character_id}/mesh/mesh.glb",
+            "format": "glb",
+            "detail_level": detail_level,
+            "source": source,
+            "generated_at": datetime.now().isoformat(),
+            "cost_usd": result["cost_usd"],
+        }
+        if source == "image":
+            mesh_meta["job_id"] = result["job_id"]
+            mesh_meta["texture_prompt"] = result.get("texture_prompt")
+            mesh_meta["reference_kind"] = reference_kind
+            mesh_meta["reference_image"] = (
+                f"characters/{character_id}/mesh_reference.png"
+                if reference_kind == "mesh_reference"
+                else f"characters/{character_id}/reference.png"
+            )
+        else:
+            mesh_meta["preview_job_id"] = result["preview_job_id"]
+            mesh_meta["refine_job_id"] = result["refine_job_id"]
+            mesh_meta["prompt"] = result["prompt"]
+
+        character.setdefault("assets", {})["mesh"] = mesh_meta
+        self.project.save_character(character_id, character)
+
+        _progress(100, f"Mesh complete for {character_id}", result["cost_usd"])
+        print(f"\n  [OK] Mesh saved: {character_id} — ${result['cost_usd']:.2f}")
+        return {
+            "status": "complete",
+            "character_id": character_id,
+            "source": source,
+            "mesh_file": f"characters/{character_id}/mesh/mesh.glb",
+            "cost_usd": result["cost_usd"],
+        }
+
+
+class MeshRenderStage:
+    """
+    Offscreen-renders a named character's mesh.glb from multiple camera
+    angles (azimuth × framing) into a kohya-ready training dataset at
+    characters/<id>/mesh_training_images/. Downstream LoRATrainingStage
+    can then retrain from that dataset with training_subdir='mesh_training_images'.
+
+    No external API cost — uses local OpenGL via pyrender.
+    """
+
+    FRAMINGS_DEFAULT = ["full_body", "medium", "closeup"]
+    AZIMUTHS_DEFAULT = [0, 45, 90, 135, 180, 225, 270, 315]
+
+    def __init__(self, project: Project):
+        self.project = project
+
+    def run(
+        self,
+        character_id: str,
+        image_size: int = 1024,
+        azimuths: Optional[list] = None,
+        framings: Optional[list] = None,
+        dry_run: bool = False,
+        progress_callback=None,
+    ) -> dict:
+        def _progress(pct, msg, cost=0.0):
+            if progress_callback:
+                progress_callback(pct, msg, cost)
+
+        print(f"\n{'-'*55}")
+        print(f"  STAGE: Mesh Multi-Angle Render ({character_id})")
+        print(f"{'-'*55}")
+
+        _progress(5, f"Loading character {character_id}...")
+
+        try:
+            character = self.project.load_character(character_id)
+        except FileNotFoundError:
+            raise RuntimeError(f"Character not found: {character_id}")
+
+        mesh_info = character.get("assets", {}).get("mesh", {}) or {}
+        mesh_rel = mesh_info.get("file") or f"characters/{character_id}/mesh/mesh.glb"
+        glb_path = self.project._path(*mesh_rel.split("/"))
+        if not glb_path.exists():
+            raise RuntimeError(
+                f"No mesh.glb for '{character_id}'. Generate the mesh first."
+            )
+
+        trigger_word = (
+            character.get("assets", {}).get("lora", {}).get("trigger_word")
+            or f"{character_id}_char"
+        )
+        visual_tag = character.get("visual_tag", "")
+        costume = character.get("costume_default", "")
+
+        framings = framings or self.FRAMINGS_DEFAULT
+        azimuths = azimuths if azimuths is not None else self.AZIMUTHS_DEFAULT
+        total = len(framings) * len(azimuths)
+
+        print(f"  Mesh:      {mesh_rel}")
+        print(f"  Framings:  {', '.join(framings)}")
+        print(f"  Azimuths:  {len(azimuths)}")
+        print(f"  Total:     {total} images @ {image_size}px")
+
+        if dry_run:
+            _progress(100, f"Dry run: would render {total} images", 0.0)
+            return {"status": "dry_run", "character_id": character_id,
+                    "total": total}
+
+        output_dir = str(
+            self.project._path("characters", character_id, "mesh_training_images")
+        )
+
+        # Clear any prior mesh_training_images so the dataset is deterministic
+        from pathlib import Path as _P
+        out = _P(output_dir)
+        if out.exists():
+            for old in list(out.glob("*.png")) + list(out.glob("*.txt")):
+                try:
+                    old.unlink()
+                except OSError:
+                    pass
+
+        _progress(10, "Loading mesh into renderer...")
+
+        # Scale progress: renderer emits 0-100 as each image finishes.
+        # Map that span into 10-95 of our overall progress.
+        def _inner_progress(inner_pct, msg):
+            _progress(10 + int(85 * inner_pct / 100), msg, 0.0)
+
+        # WebGL backend via Playwright + <model-viewer>. Matches the UI's
+        # 3D viewer quality: proper PBR, IBL, no baked-highlight artifacts.
+        # Use apis.mesh_renderer.MeshRenderer (pyrender) only as a fallback
+        # if Playwright isn't available.
+        try:
+            from apis.webgl_mesh_renderer import WebGLMeshRenderer
+            renderer = WebGLMeshRenderer(image_size=image_size)
+        except ImportError:
+            print("  [WARN] Playwright not available — falling back to pyrender")
+            from apis.mesh_renderer import MeshRenderer
+            renderer = MeshRenderer(image_size=image_size)
+        result = renderer.render_multi_angle(
+            glb_path=str(glb_path),
+            output_dir=output_dir,
+            trigger_word=trigger_word,
+            visual_tag=visual_tag,
+            costume=costume,
+            azimuths=azimuths,
+            framings=framings,
+            progress_callback=_inner_progress,
+        )
+
+        character.setdefault("assets", {})["mesh_renders"] = {
+            "output_dir": f"characters/{character_id}/mesh_training_images",
+            "count": result["count"],
+            "framings": framings,
+            "azimuths": azimuths,
+            "image_size": image_size,
+            "rendered_at": datetime.now().isoformat(),
+            "source_mesh": mesh_rel,
+            "trigger_word": trigger_word,
+        }
+        self.project.save_character(character_id, character)
+
+        _progress(100, f"Rendered {result['count']} images", 0.0)
+        print(f"\n  [OK] {result['count']} renders at {output_dir}")
+        return {
+            "status": "complete",
+            "character_id": character_id,
+            "count": result["count"],
+            "output_dir": f"characters/{character_id}/mesh_training_images",
+            "trigger_word": trigger_word,
+        }
+
+
 class AnimationStage:
     """
     Builds Cartwheel motion libraries for named characters.

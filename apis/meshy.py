@@ -144,12 +144,23 @@ class MeshyClient(BaseAPIClient):
             files["model"] = str(p)
             print(f"      ↳ mesh.{ext}")
 
-        for tex_type, tex_url in job_data.get("texture_urls", {}).items():
-            if tex_url:
-                p = out / f"texture_{tex_type}.png"
+        # Meshy v2 returns texture_urls as a list of dicts (one per material);
+        # older responses sometimes returned a single dict. Normalize both.
+        tex_urls = job_data.get("texture_urls") or []
+        if isinstance(tex_urls, dict):
+            tex_entries = [tex_urls]
+        else:
+            tex_entries = [t for t in tex_urls if isinstance(t, dict)]
+
+        for i, entry in enumerate(tex_entries):
+            suffix = f"_{i}" if len(tex_entries) > 1 else ""
+            for tex_type, tex_url in entry.items():
+                if not tex_url or not isinstance(tex_url, str):
+                    continue
+                p = out / f"texture_{tex_type}{suffix}.png"
                 self._stream(tex_url, p)
-                files[f"texture_{tex_type}"] = str(p)
-                print(f"      ↳ texture_{tex_type}.png")
+                files[f"texture_{tex_type}{suffix}"] = str(p)
+                print(f"      ↳ texture_{tex_type}{suffix}.png")
 
         meta_p = out / "meshy_meta.json"
         with open(meta_p, "w") as f:
@@ -165,6 +176,178 @@ class MeshyClient(BaseAPIClient):
             with open(path, "wb") as f:
                 for chunk in r.iter_bytes(8192):
                     f.write(chunk)
+
+    # ------------------------------------------------------------------
+    # Image-to-3D (named characters with a reference image)
+    # ------------------------------------------------------------------
+
+    def submit_image_to_3d(
+        self,
+        image_path: str,
+        ai_model: str = "meshy-6",
+        target_polycount: int = 30000,
+        topology: str = "quad",
+        enable_pbr: bool = True,
+        symmetry_mode: str = "auto",
+        texture_prompt: str = "",
+    ) -> str:
+        """
+        Submit an image-to-3D job. Image is sent inline as a base64 data URI
+        so the local file doesn't need to be hosted anywhere public.
+        """
+        import base64
+        import mimetypes
+
+        mime, _ = mimetypes.guess_type(image_path)
+        mime = mime or "image/png"
+        with open(image_path, "rb") as f:
+            b64 = base64.b64encode(f.read()).decode("ascii")
+        data_uri = f"data:{mime};base64,{b64}"
+
+        payload = {
+            "image_url": data_uri,
+            "ai_model": ai_model,
+            "topology": topology,
+            "target_polycount": target_polycount,
+            "should_remesh": True,
+            "should_texture": True,
+            "symmetry_mode": symmetry_mode,
+        }
+        # enable_pbr is only supported on some models (rejected by meshy-4).
+        if enable_pbr and ai_model not in ("meshy-4",):
+            payload["enable_pbr"] = enable_pbr
+        if texture_prompt:
+            payload["texture_prompt"] = texture_prompt
+
+        resp = self.post("/openapi/v1/image-to-3d", json=payload)
+        job_id = resp.json().get("result")
+        if not job_id:
+            raise APIError("meshy", 0, f"No image-to-3d job ID: {resp.text}")
+        print(f"    ↳ image-to-3d submitted: {job_id}")
+        return job_id
+
+    def generate_named_character_mesh_from_image(
+        self,
+        character: dict,
+        reference_image_path: str,
+        output_dir: str,
+        detail_level: str = "hero",
+        output_format: str = "glb",
+        texture_prompt: str = "",
+        symmetry_mode: str = "auto",
+        progress_callback=None,
+    ) -> dict:
+        """
+        Build a named character mesh from their existing reference portrait.
+        Single-pass job (no preview/refine split for image-to-3D).
+        """
+        display = character.get("display_name", character.get("character_id", "character"))
+        visual_tag = (character.get("visual_tag") or "").strip()
+        costume = (character.get("costume_default") or "").strip()
+
+        if not texture_prompt:
+            parts = ["ancient Babylon 600 BCE, Mesopotamian"]
+            if visual_tag:
+                parts.append(visual_tag)
+            if costume:
+                parts.append(f"wearing {costume}")
+            parts.append("photorealistic textures, detailed fabric, skin, and hair")
+            texture_prompt = ", ".join(parts)
+
+        polycount = {"hero": 30000, "medium": 20000, "low": 10000}.get(detail_level, 30000)
+
+        def _p(pct, msg):
+            if progress_callback:
+                progress_callback(pct, msg)
+
+        _p(15, f"Uploading reference image for {display}...")
+        job_id = self.submit_image_to_3d(
+            image_path=reference_image_path,
+            target_polycount=polycount,
+            texture_prompt=texture_prompt,
+            symmetry_mode=symmetry_mode,
+        )
+
+        _p(25, f"Meshy image-to-3D running ({display})...")
+        final = self.poll(job_id, "/openapi/v1/image-to-3d", label="image-to-3d")
+
+        _p(90, "Downloading mesh + textures...")
+        files = self._download_mesh(final, output_dir, output_format)
+
+        return {
+            "job_id": job_id,
+            "files": files,
+            "cost_usd": self.COST_MESH.get(detail_level, 0.50),
+            "texture_prompt": texture_prompt,
+            "detail_level": detail_level,
+            "source": "image",
+            "symmetry_mode": symmetry_mode,
+        }
+
+    # ------------------------------------------------------------------
+    # Named character mesh (T-pose portrait mesh for LoRA retraining)
+    # ------------------------------------------------------------------
+
+    def generate_named_character_mesh(
+        self,
+        character: dict,
+        output_dir: str,
+        detail_level: str = "hero",
+        output_format: str = "glb",
+        period_prefix: str = "ancient Babylon 600 BCE, Mesopotamian",
+        progress_callback=None
+    ) -> dict:
+        """
+        Generate a T-pose mesh for a named character built from
+        visual_tag + costume_default. GLB output so the browser can view it.
+        """
+        display = character.get("display_name", character.get("character_id", "character"))
+        visual_tag = (character.get("visual_tag") or "").strip()
+        costume = (character.get("costume_default") or "").strip()
+        if not visual_tag:
+            raise APIError("meshy", 0, f"{display} has no visual_tag — cannot build mesh prompt")
+
+        prompt_parts = [
+            period_prefix,
+            visual_tag,
+            f"wearing {costume}" if costume else None,
+            "T-pose, arms out to sides, full body, standing straight, neutral expression",
+            "game-ready rigged character, photorealistic, detailed face and hands",
+        ]
+        prompt = ", ".join(p for p in prompt_parts if p)
+        negative = "modern clothing, armor, fantasy, greek, roman, cartoon, nudity, extra limbs, deformed hands"
+
+        polycount = {"hero": 20000, "medium": 10000, "low": 4000}.get(detail_level, 20000)
+        tex_res   = {"hero": 2048,  "medium": 1024,  "low": 512 }.get(detail_level, 2048)
+
+        def _p(pct, msg):
+            if progress_callback:
+                progress_callback(pct, msg)
+
+        _p(15, f"Submitting preview job for {display}...")
+        preview_id = self.submit_preview(prompt, negative, target_polycount=polycount)
+
+        _p(20, f"Meshy preview running ({display})...")
+        self.poll(preview_id, "/v2/text-to-3d", label="preview")
+
+        _p(55, f"Submitting refine job for {display}...")
+        refine_id = self.submit_refine(preview_id, texture_resolution=tex_res)
+
+        _p(60, f"Meshy refine running ({display})...")
+        final = self.poll(refine_id, "/v2/text-to-3d", label="refine")
+
+        _p(90, "Downloading mesh + textures...")
+        files = self._download_mesh(final, output_dir, output_format)
+
+        return {
+            "preview_job_id": preview_id,
+            "refine_job_id": refine_id,
+            "files": files,
+            "cost_usd": self.COST_MESH.get(detail_level, 0.50),
+            "prompt": prompt,
+            "negative_prompt": negative,
+            "detail_level": detail_level,
+        }
 
     # ------------------------------------------------------------------
     # Text-to-Animation (background characters only)

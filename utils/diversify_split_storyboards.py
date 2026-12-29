@@ -166,13 +166,20 @@ def _load_character_visuals(project: Project) -> dict:
     return visuals
 
 
-def _world_visual_style(world: dict) -> str:
-    """Pull the world bible's visual_style and run it through the
-    storyboard-medium adapter so photoreal terms get stripped before
-    we hand it to SDXL. Matches what StoryboardStage does."""
-    from apis.prompt_builder import adapt_style_for_storyboard
+def _world_visual_style(world: dict, realistic_mode: bool = True) -> str:
+    """
+    Two-pass aware: in realistic_mode (the new default), use world_bible's
+    visual_style VERBATIM so diversified continuations match Pass A's
+    realistic output — they'll be stylized later by Pass B. In legacy mode,
+    run through adapt_style_for_storyboard to produce pen-and-ink directly.
+    """
     style = (world or {}).get("visual_style") or ""
-    return adapt_style_for_storyboard(style) if style else ""
+    if not style:
+        return ""
+    if realistic_mode:
+        return style
+    from apis.prompt_builder import adapt_style_for_storyboard
+    return adapt_style_for_storyboard(style)
 
 
 def diversify_shot(
@@ -211,11 +218,26 @@ def diversify_shot(
     # mutating shot.json until after the render succeeds.
     shot_for_prompt = json.loads(json.dumps(shot))
     shot_for_prompt.setdefault("storyboard", {})["storyboard_prompt"] = new_prompt
+    # Skip visual_tag/costume injection for LoRA-backed characters so
+    # the LoRA's learned appearance isn't fought by a competing text
+    # description in the prompt.
+    lora_char_ids = {c["trigger_word"].split("_")[0].lower()
+                     for c in loras if c.get("trigger_word")}
+    # trigger_word is typically "<char_id>_char" — lowercase the prefix
+    lora_char_ids = set()
+    for c in loras:
+        tw = c.get("trigger_word", "")
+        if tw.endswith("_char"):
+            lora_char_ids.add(tw[:-5].lower())
+        elif tw:
+            lora_char_ids.add(tw.lower())
+
     final_prompt = build_storyboard_prompt(
         scene_prompt=new_prompt,
         shot=shot_for_prompt,
         character_visuals=character_visuals,
         visual_style=visual_style,
+        char_ids_with_loras=lora_char_ids,
     )
 
     result: dict = {
@@ -276,6 +298,18 @@ def diversify_shot(
             v_meta = comfy.generate_storyboard_vertical(
                 prompt=final_prompt, output_path=str(v_path), seed=seed,
             )
+
+        # Two-pass aware: diversify produces realistic output (matches
+        # Pass A). Snapshot to storyboard_realistic.png so Pass B reads
+        # it as canonical realistic input when restyling. This preserves
+        # the two-pass architecture for continuation shots.
+        import shutil as _shutil_cp
+        try:
+            _shutil_cp.copy2(str(h_path), str(shot_dir / "storyboard_realistic.png"))
+            if v_path.exists():
+                _shutil_cp.copy2(str(v_path), str(shot_dir / "storyboard_realistic_vertical.png"))
+        except Exception as _e:
+            print(f"  [WARN] realistic snapshot failed for {shot_id}: {_e}")
 
     # Update shot.json. Preserve the parent-inherited cinematic data
     # but stamp the new prompt + any angle metadata Claude returned.

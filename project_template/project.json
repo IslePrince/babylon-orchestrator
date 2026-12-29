@@ -53,6 +53,7 @@
     "stages": [
       "ingest", "world_bible", "screenplay", "characters", "character_sheets",
       "lora_training", "voice_recording", "screenplay_review",
+      "set_designer",
       "cinematographer", "storyboard",
       "editing_room", "sound_fx", "audio_score", "asset_manifest",
       "mesh_generation", "animation", "scene_assembly",
@@ -64,6 +65,12 @@
         "approved_by": null,
         "approved_at": null,
         "description": "Screenplay approved before ElevenLabs voice recording spend"
+      },
+      "sets_to_cinematographer": {
+        "approved": false,
+        "approved_by": null,
+        "approved_at": null,
+        "description": "Set list approved (review on Sets page) before shots are designed against them"
       },
       "cut_to_sound": {
         "approved": false,
@@ -96,6 +103,7 @@
         "ingest_to_screenplay": true,
         "screenplay_to_characters": true,
         "characters_to_character_sheets": true,
+        "set_designer_to_cinematographer": false,
         "cinematographer_to_storyboard": true,
         "sound_fx_to_audio_score": true,
         "mesh_batch_to_next_batch": true

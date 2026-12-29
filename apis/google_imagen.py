@@ -174,6 +174,7 @@ class GoogleImagenClient:
         character_visuals: dict = None,
         visual_style: str = "",
         force: bool = False,
+        set_visuals: dict = None,
     ) -> list:
         """
         Generate storyboard images for a list of shot dicts.
@@ -206,8 +207,12 @@ class GoogleImagenClient:
                 continue
 
             # Build enriched prompt with visual style + character descriptions
+            # + set description (set_id lookup anchors the SETTING for consistency).
             from .prompt_builder import build_storyboard_prompt
-            prompt = build_storyboard_prompt(prompt, shot, character_visuals, self._visual_style)
+            prompt = build_storyboard_prompt(
+                prompt, shot, character_visuals, self._visual_style,
+                set_visuals=set_visuals,
+            )
 
             image_ref = storyboard_cfg.get("image_ref", "")
             if not image_ref:

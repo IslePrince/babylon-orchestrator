@@ -1504,6 +1504,206 @@ def serve_character_reference(slug, char_id):
     return send_file(str(ref_path), mimetype="image/png")
 
 
+# ------------------------------------------------------------------
+# Sets (per-chapter set list, drives storyboard SETTING consistency)
+# ------------------------------------------------------------------
+
+@api_bp.route("/<slug>/sets")
+def list_all_sets(slug):
+    """Return sets for every chapter so the Sets page can group by chapter."""
+    project = _get_project(slug)
+    chapters_with_sets = []
+    for ch_id in project.get_all_chapter_ids():
+        try:
+            ch = project.load_chapter(ch_id)
+        except FileNotFoundError:
+            continue
+        sets_data = project.load_sets(ch_id)
+        sets = sets_data.get("sets", [])
+        # Strip large fields for listing (clients fetch full data via single-set endpoint)
+        summaries = []
+        for s in sets:
+            sid = s.get("set_id", "")
+            ref_path = project.set_reference_path(ch_id, sid)
+            summaries.append({
+                "set_id": sid,
+                "name": s.get("name", ""),
+                "type": s.get("type", ""),
+                "description": s.get("description", ""),
+                "lighting": s.get("lighting", ""),
+                "palette": s.get("palette", []),
+                "scene_refs": s.get("scene_refs", []),
+                "has_reference_image": ref_path.exists(),
+            })
+        chapters_with_sets.append({
+            "chapter_id": ch_id,
+            "title": ch.get("title", ch_id),
+            "set_count": len(summaries),
+            "sets": summaries,
+        })
+    return jsonify(chapters_with_sets)
+
+
+@api_bp.route("/<slug>/chapter/<chapter_id>/sets")
+def list_chapter_sets(slug, chapter_id):
+    """Return all sets for a single chapter."""
+    project = _get_project(slug)
+    sets_data = project.load_sets(chapter_id)
+    # Annotate each set with reference-image existence
+    for s in sets_data.get("sets", []):
+        sid = s.get("set_id", "")
+        s["has_reference_image"] = project.set_reference_path(chapter_id, sid).exists()
+    return jsonify(sets_data)
+
+
+@api_bp.route("/<slug>/chapter/<chapter_id>/set/<set_id>")
+def get_chapter_set(slug, chapter_id, set_id):
+    """Return a single set's full JSON."""
+    project = _get_project(slug)
+    s = project.load_set(chapter_id, set_id)
+    if s is None:
+        return jsonify({"error": "Set not found"}), 404
+    s["has_reference_image"] = project.set_reference_path(chapter_id, set_id).exists()
+    return jsonify(s)
+
+
+@api_bp.route("/<slug>/chapter/<chapter_id>/set/<set_id>", methods=["PUT"])
+def update_chapter_set(slug, chapter_id, set_id):
+    """Update editable fields on a set."""
+    updates = request.get_json(force=True)
+    project = _get_project(slug)
+
+    s = project.load_set(chapter_id, set_id)
+    if s is None:
+        return jsonify({"error": "Set not found"}), 404
+
+    ALLOWED = {
+        "name", "type", "description", "lighting", "palette",
+        "architecture", "props_present", "scene_refs",
+    }
+    for k, v in updates.items():
+        if k in ALLOWED:
+            s[k] = v
+
+    project.save_set(chapter_id, set_id, s)
+    return jsonify({"ok": True, "set_id": set_id})
+
+
+@api_bp.route("/<slug>/chapter/<chapter_id>/set/<set_id>/generate-reference", methods=["POST"])
+def generate_set_reference(slug, chapter_id, set_id):
+    """Generate a 16:9 environment reference image for a set.
+
+    Mirrors the character generate-reference flow: prefer ComfyUI (free, local)
+    when available, fall back to Stability. Reference images are for human
+    review only — they are NOT used as image-to-image style guides for
+    storyboards (that would override shot composition).
+    """
+    data = request.get_json(force=True) if request.data else {}
+    prompt_override = data.get("prompt_override", "").strip()
+    feedback = data.get("feedback", "").strip()
+
+    project = _get_project(slug)
+    s = project.load_set(chapter_id, set_id)
+    if s is None:
+        return jsonify({"error": "Set not found"}), 404
+
+    # Build prompt
+    if prompt_override:
+        prompt = prompt_override
+    else:
+        from apis.prompt_builder import build_set_reference_prompt
+        from apis.claude_client import ClaudeClient
+        visual_style = ""
+        world_context = {}
+        try:
+            wb = project.load_world_bible()
+            bible = wb.get("world_bible", wb)
+            visual_style = bible.get("visual_style", "")
+            world_context = ClaudeClient._extract_world_context(wb)
+        except FileNotFoundError:
+            pass
+        prompt = build_set_reference_prompt(s, visual_style, world_context=world_context)
+
+    if feedback:
+        prompt += f". Additional direction: {feedback}"
+
+    from core.cost_manager import CostManager
+    costs = CostManager(project)
+
+    use_comfyui = False
+    if project.is_api_enabled("comfyui"):
+        from apis.comfyui import ComfyUIClient
+        comfyui_url = project.get_api_config("comfyui").get("url")
+        if ComfyUIClient.is_available(comfyui_url):
+            use_comfyui = True
+
+    output_path = str(project.set_reference_path(chapter_id, set_id))
+
+    if use_comfyui:
+        from apis.comfyui import ComfyUIClient
+        api_name = "comfyui"
+        try:
+            comfyui_cfg = project.get_api_config("comfyui")
+            with ComfyUIClient(
+                base_url=comfyui_cfg.get("url"),
+                checkpoint=comfyui_cfg.get("checkpoint"),
+            ) as client:
+                # ComfyUI uses character_reference for 1:1 portraits — for sets
+                # we want a 16:9 environment plate. Fall back to generic
+                # storyboard generation at 16:9 if a dedicated set helper
+                # isn't available on the ComfyUI client.
+                if hasattr(client, "generate_set_reference"):
+                    result = client.generate_set_reference(prompt, output_path)
+                else:
+                    result = client.generate_storyboard(prompt, output_path)
+        except Exception as e:
+            return jsonify({"error": str(e)}), 500
+    else:
+        api_name = "stabilityai"
+        try:
+            costs.check_api_allowed("stabilityai")
+            costs.check_budget("stabilityai", 0.04)
+        except Exception as e:
+            return jsonify({"error": str(e)}), 402
+        from apis.stability import StabilityClient
+        try:
+            with StabilityClient() as client:
+                result = client.generate_set_reference(prompt, output_path)
+        except Exception as e:
+            return jsonify({"error": str(e)}), 500
+
+    if result.get("cost_usd", 0) > 0:
+        costs.record(
+            api_name, result["cost_usd"], "set_reference",
+            f"Reference image for {s.get('name', set_id)}",
+            entity_id=chapter_id,
+        )
+
+    # Persist reference path on the set
+    s.setdefault("assets", {})["reference_image"] = (
+        f"chapters/{chapter_id}/sets/{set_id}/reference.png"
+    )
+    project.save_set(chapter_id, set_id, s)
+
+    return jsonify({
+        "status": "generated",
+        "set_id": set_id,
+        "provider": api_name,
+        "cost_usd": result.get("cost_usd", 0),
+        "prompt_used": prompt[:200],
+    })
+
+
+@api_bp.route("/<slug>/chapter/<chapter_id>/set/<set_id>/reference-image")
+def serve_set_reference(slug, chapter_id, set_id):
+    """Serve the set reference PNG."""
+    project = _get_project(slug)
+    ref_path = project.set_reference_path(chapter_id, set_id)
+    if not ref_path.exists():
+        return jsonify({"error": "No reference image"}), 404
+    return send_file(str(ref_path), mimetype="image/png")
+
+
 @api_bp.route("/<slug>/character/<char_id>/training-images")
 def list_training_images(slug, char_id):
     """List all training sheet images for a character."""
@@ -1599,6 +1799,239 @@ def character_lora_status(slug, char_id):
         "deployed_to": lora_info.get("deployed_to", ""),
         "training_images_count": training_count,
         "ready_to_train": training_count >= 10,
+    })
+
+
+@api_bp.route("/<slug>/character/<char_id>/mesh-status")
+def character_mesh_status(slug, char_id):
+    """Report whether a Meshy-generated 3D mesh exists for the character."""
+    project = _get_project(slug)
+    try:
+        char = project.load_character(char_id)
+    except FileNotFoundError:
+        return jsonify({"error": "Character not found"}), 404
+
+    mesh_info = char.get("assets", {}).get("mesh", {}) or {}
+    mesh_rel = mesh_info.get("file") or f"characters/{char_id}/mesh/mesh.glb"
+    mesh_path = Path(project.root) / mesh_rel
+
+    exists = mesh_path.exists() and mesh_path.stat().st_size > 1000
+    size_mb = round(mesh_path.stat().st_size / 1024 / 1024, 2) if exists else 0
+
+    ref_path = Path(project.root) / "characters" / char_id / "reference.png"
+    mesh_ref_path = Path(project.root) / "characters" / char_id / "mesh_reference.png"
+    renders_dir = Path(project.root) / "characters" / char_id / "mesh_training_images"
+    render_count = (
+        len(list(renders_dir.glob("*.png"))) if renders_dir.exists() else 0
+    )
+    renders_info = char.get("assets", {}).get("mesh_renders", {}) or {}
+
+    return jsonify({
+        "character_id": char_id,
+        "exists": exists,
+        "size_mb": size_mb,
+        "file": mesh_rel if exists else None,
+        "format": mesh_info.get("format", "glb"),
+        "detail_level": mesh_info.get("detail_level"),
+        "source": mesh_info.get("source", "text"),
+        "preview_job_id": mesh_info.get("preview_job_id"),
+        "refine_job_id": mesh_info.get("refine_job_id"),
+        "job_id": mesh_info.get("job_id"),
+        "generated_at": mesh_info.get("generated_at"),
+        "prompt": mesh_info.get("prompt"),
+        "texture_prompt": mesh_info.get("texture_prompt"),
+        "cost_usd": mesh_info.get("cost_usd"),
+        "has_visual_tag": bool((char.get("visual_tag") or "").strip()),
+        "has_reference_image": ref_path.exists(),
+        "has_mesh_reference_image": mesh_ref_path.exists(),
+        "mesh_renders_count": render_count,
+        "mesh_renders_rendered_at": renders_info.get("rendered_at"),
+        "mesh_renders_image_size": renders_info.get("image_size"),
+    })
+
+
+@api_bp.route("/<slug>/character/<char_id>/mesh-file")
+def serve_character_mesh(slug, char_id):
+    """Serve the character's GLB mesh for in-browser <model-viewer>."""
+    project = _get_project(slug)
+    mesh_dir = Path(project.root) / "characters" / char_id / "mesh"
+    mesh_path = mesh_dir / "mesh.glb"
+    if not mesh_path.exists():
+        return jsonify({"error": "No mesh generated"}), 404
+    if not mesh_path.resolve().is_relative_to(mesh_dir.resolve()):
+        return jsonify({"error": "Invalid path"}), 403
+    return send_file(str(mesh_path), mimetype="model/gltf-binary")
+
+
+@api_bp.route("/<slug>/character/<char_id>/mesh-renders")
+def list_mesh_renders(slug, char_id):
+    """List all multi-angle mesh render PNGs for a character."""
+    project = _get_project(slug)
+    renders_dir = Path(project.root) / "characters" / char_id / "mesh_training_images"
+    if not renders_dir.exists():
+        return jsonify([])
+    images = sorted(renders_dir.glob("*.png"))
+    result = []
+    for img in images:
+        caption_file = img.with_suffix(".txt")
+        caption = ""
+        if caption_file.exists():
+            caption = caption_file.read_text(encoding="utf-8").strip()
+        label = img.stem
+        # strip leading trigger word for a cleaner human label
+        trigger = (
+            project.load_character(char_id)
+                   .get("assets", {}).get("lora", {}).get("trigger_word", "")
+        )
+        if trigger and label.startswith(trigger + "_"):
+            label = label[len(trigger) + 1:]
+        label = label.replace("_", " ")
+        result.append({
+            "filename": img.name,
+            "label": label,
+            "caption": caption,
+        })
+    return jsonify(result)
+
+
+@api_bp.route("/<slug>/character/<char_id>/mesh-render/<filename>")
+def serve_mesh_render(slug, char_id, filename):
+    """Serve a single multi-angle mesh render PNG."""
+    project = _get_project(slug)
+    renders_dir = (
+        Path(project.root) / "characters" / char_id / "mesh_training_images"
+    )
+    img_path = renders_dir / filename
+    if not img_path.exists():
+        return jsonify({"error": "Image not found"}), 404
+    if not img_path.resolve().is_relative_to(renders_dir.resolve()):
+        return jsonify({"error": "Invalid path"}), 403
+    return send_file(str(img_path), mimetype="image/png")
+
+
+@api_bp.route("/<slug>/character/<char_id>/mesh-reference-image")
+def serve_mesh_reference(slug, char_id):
+    """Serve the photorealistic mesh reference PNG used for Meshy image-to-3D."""
+    project = _get_project(slug)
+    ref_path = Path(project.root) / "characters" / char_id / "mesh_reference.png"
+    if not ref_path.exists():
+        return jsonify({"error": "No mesh reference image"}), 404
+    return send_file(str(ref_path), mimetype="image/png")
+
+
+@api_bp.route("/<slug>/character/<char_id>/generate-mesh-reference", methods=["POST"])
+def generate_mesh_reference(slug, char_id):
+    """
+    Generate a photorealistic full-body mesh reference image via ComfyUI,
+    applying the character's LoRA if one is deployed. This image feeds Meshy
+    image-to-3D — separate from the pen-and-ink storyboard reference.png.
+    """
+    data = request.get_json(force=True) or {}
+    prompt_override = (data.get("prompt_override") or "").strip()
+    feedback = (data.get("feedback") or "").strip()
+
+    project = _get_project(slug)
+    try:
+        char = project.load_character(char_id)
+    except FileNotFoundError:
+        return jsonify({"error": "Character not found"}), 404
+
+    if not project.is_api_enabled("comfyui"):
+        return jsonify({"error": "ComfyUI is not enabled for this project"}), 400
+
+    from apis.comfyui import ComfyUIClient, ComfyUIError
+    from apis.claude_client import ClaudeClient
+
+    comfyui_cfg = project.get_api_config("comfyui")
+    comfyui_url = comfyui_cfg.get("url")
+    if not ComfyUIClient.is_available(comfyui_url):
+        return jsonify({"error": "ComfyUI is not reachable"}), 503
+
+    # Build prompt
+    if prompt_override:
+        prompt = prompt_override
+    else:
+        from apis.prompt_builder import build_mesh_reference_prompt
+        world_context = {}
+        try:
+            wb = project.load_world_bible()
+            world_context = ClaudeClient._extract_world_context(wb)
+        except FileNotFoundError:
+            pass
+        prompt = build_mesh_reference_prompt(char, world_context=world_context)
+
+    if feedback:
+        prompt += f". Additional direction: {feedback}"
+
+    from apis.prompt_builder import build_mesh_reference_negative
+    negative_prompt = build_mesh_reference_negative()
+
+    # Apply the character's LoRA if locally present AND deployed in ComfyUI
+    lora_info = char.get("assets", {}).get("lora", {}) or {}
+    lora_file = lora_info.get("file", "")
+    trigger_word = lora_info.get("trigger_word", "")
+    safetensors_name = f"{trigger_word}.safetensors" if trigger_word else ""
+
+    lora_configs = []
+    try:
+        with ComfyUIClient(
+            base_url=comfyui_url,
+            checkpoint=comfyui_cfg.get("checkpoint"),
+        ) as client:
+            available = client.get_available_loras() or []
+            local_exists = bool(
+                lora_file
+                and (Path(project.root) / lora_file).exists()
+            )
+            if (
+                safetensors_name
+                and safetensors_name in available
+                and local_exists
+            ):
+                lora_configs.append({
+                    "file": safetensors_name,
+                    "weight": 0.85,
+                    "trigger_word": trigger_word,
+                })
+
+            output_path = str(
+                Path(project.root) / "characters" / char_id / "mesh_reference.png"
+            )
+
+            if lora_configs:
+                result = client.generate_storyboard_with_loras(
+                    prompt=prompt,
+                    output_path=output_path,
+                    lora_configs=lora_configs,
+                    width=768,
+                    height=1344,
+                    negative_prompt=negative_prompt,
+                )
+            else:
+                result = client.generate_storyboard(
+                    prompt=prompt,
+                    output_path=output_path,
+                    width=768,
+                    height=1344,
+                    negative_prompt=negative_prompt,
+                )
+    except ComfyUIError as e:
+        return jsonify({"error": str(e)}), 500
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+    char.setdefault("assets", {})["mesh_reference_image"] = (
+        f"characters/{char_id}/mesh_reference.png"
+    )
+    project.save_character(char_id, char)
+
+    return jsonify({
+        "status": "generated",
+        "character_id": char_id,
+        "used_lora": bool(lora_configs),
+        "lora_file": safetensors_name if lora_configs else None,
+        "cost_usd": result.get("cost_usd", 0.0),
+        "prompt_used": prompt[:300],
     })
 
 

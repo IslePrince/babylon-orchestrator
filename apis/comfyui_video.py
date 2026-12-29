@@ -80,6 +80,8 @@ class ComfyUIVideoClient:
     """WanInfiniteTalkToVideo client. Free per-clip, runs on local GPU."""
 
     def __init__(self, base_url: Optional[str] = None):
+        # Owner 2026-10-13: no lip-sync (InfiniteTalk) on the local GPU: too resource intensive. Comfy Cloud only.
+        raise ComfyUIVideoError('local InfiniteTalk is off (owner 2026-10-13): run lip-sync on Comfy Cloud')
         self.base_url = (
             base_url
             or os.getenv("COMFYUI_URL", "").strip()
