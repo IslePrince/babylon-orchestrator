@@ -13,6 +13,7 @@ from typing import Optional
 from core.project import Project
 from core.cost_manager import CostManager, GateLockError, BudgetExceededError
 from core.git_manager import GitManager
+from apis import shot_design
 from apis.claude_client import ClaudeClient
 from apis.elevenlabs import ElevenLabsClient
 from apis.meshy import MeshyClient
@@ -706,7 +707,10 @@ class CharacterStage(PipelineStage):
 class CinematographerStage(PipelineStage):
 
     def run(self, chapter_id: str, scene_id: Optional[str] = None,
-            dry_run: bool = False, progress_callback=None) -> dict:
+            dry_run: bool = False, progress_callback=None,
+            preview: bool = False) -> dict:
+        """preview=True writes the plan next to the chapter
+        (shot_plan_preview.json/.md/.csv) and leaves its shots alone."""
         def _progress(pct, msg, cost=0.0):
             if progress_callback:
                 progress_callback(pct, msg, cost)
@@ -724,6 +728,28 @@ class CinematographerStage(PipelineStage):
             raise FileNotFoundError(f"Screenplay not found: {screenplay_path}")
 
         screenplay_text = screenplay_path.read_text(encoding="utf-8")
+
+        # Load sets so the cinematographer can assign set_id per shot.
+        # This is the anchor for location consistency — without it, Claude
+        # invents backgrounds freeform and the world's prime state (e.g.
+        # "Hanging Gardens") bleeds into every shot. Sets are optional for
+        # backward compatibility with existing projects that predate the
+        # SetDesignerStage; when absent the cinematographer falls back to
+        # its legacy freeform behavior.
+        sets = self.project.load_sets(chapter_id).get("sets", [])
+        if sets:
+            # Enforce the review gate: user must approve sets before they're
+            # locked into shots. Dry runs skip gate checks (memory rule).
+            if not dry_run and not self.project.is_gate_open("sets_to_cinematographer"):
+                raise GateLockError(
+                    "Cinematographer is locked until gate 'sets_to_cinematographer' "
+                    "is approved. Review sets in /sets, edit as needed, then run: "
+                    "orchestrator approve-gate sets_to_cinematographer"
+                )
+            print(f"  Sets loaded: {len(sets)} ({[s['set_id'] for s in sets]})")
+        else:
+            print(f"  [INFO] No sets.json for {chapter_id} — cinematographer will "
+                  f"invent settings freeform (run 'set-designer' first for consistency)")
 
         # Load audio recordings for actual durations (if voice recording has run)
         recordings_map = {}  # text[:100] -> {recording_id, duration_sec, character_id, audio_ref}
@@ -780,49 +806,76 @@ class CinematographerStage(PipelineStage):
                 # Extract scene text from screenplay
                 scene_text = self._extract_scene_from_screenplay(screenplay_text, sid)
 
-                # Parse dialogue + action beats for the cinematographer
-                beats = self._parse_screenplay_beats(scene_text)
-                beat_map = self._format_beats_for_prompt(beats, recordings_map)
-                if beats:
-                    dialogue_beats = sum(1 for b in beats if b["type"] == "dialogue")
-                    action_beats = sum(1 for b in beats if b["type"] == "action")
-                    print(f"  Beat map: {len(beats)} beats ({dialogue_beats} dialogue, {action_beats} action)")
+                # Story first: intent, scene check and a reason per shot.
+                # The method and its checks live in apis/shot_design.py.
+                beats = shot_design.parse_beats(scene_text)
+                guessed = shot_design.time_beats(
+                    beats, list(recordings_map.values()), self._load_alignment)
+                if guessed:
+                    print(f"  [WARN] no word timings, seconds are estimates: "
+                          f"{guessed}")
+                print(f"  {len(beats)} beats "
+                      f"({sum(b['type'] == 'dialogue' for b in beats)} speeches)")
 
-                estimated = self.costs.estimate_claude(input_tokens=2000, output_tokens=3000)
+                # Whoever speaks is in the cast, even when the chapter's
+                # featured list was never filled in.
+                cast = {c["character_id"]: c for c in characters}
+                for b in beats:
+                    who = b.get("speaker")
+                    if who and who not in cast:
+                        try:
+                            cast[who] = self.project.load_character(who)
+                        except FileNotFoundError:
+                            cast[who] = {"display_name": who}
+                print(f"  Cast: {list(cast)}")
+
+                estimated = shot_design.estimate_cost(beats)
                 if dry_run:
-                    print(f"  DRY RUN — estimated ${estimated:.4f}")
+                    print(f"  DRY RUN — estimated ${estimated:.2f}")
                     continue
 
                 self.costs.check_budget("claude", estimated)
 
-                result = claude.cinematographer_pass(
-                    scene_text=scene_text,
-                    scene_id=sid,
-                    location=location,
-                    characters_in_scene=characters,
-                    world_bible=world_bible,
-                    chapter_id=chapter_id,
-                    character_visuals=character_visuals,
-                    beat_map=beat_map,
-                )
-                cost = result.pop("_cost_usd", estimated)
-                self.costs.record("claude", cost, "cinematographer",
-                                  f"Cinematographer pass {sid}", entity_id=chapter_id)
-                total_cost += cost
+                spent = []
 
-                shots = result.get("shots", [])
-                print(f"  [OK] {len(shots)} shots from cinematographer for {sid}")
+                def _record(usd, what):
+                    spent.append(usd)
+                    self.costs.record("claude", usd, "cinematographer",
+                                      f"Shot design {sid}: {what}",
+                                      entity_id=chapter_id)
 
-                # Post-process: ensure 1 shot per dialogue beat.
-                # The LLM often under-produces shots. Fill gaps
-                # with programmatic close-ups so every dialogue
-                # line has a dedicated shot for audio sync.
-                shots = self._ensure_dialogue_coverage(shots, beats)
-                print(f"  [OK] {len(shots)} shots after dialogue coverage pass")
+                # Standing decisions for this chapter, one per line.
+                notes_path = self.project._path(
+                    "chapters", chapter_id, "director_notes.md")
+                notes = (notes_path.read_text(encoding="utf-8")
+                         if notes_path.exists() else "")
+
+                plan = shot_design.design_scene(
+                    claude.client, beats,
+                    cast=cast,
+                    sets=sets,
+                    world=claude._extract_world_context(world_bible),
+                    on_cost=_record, notes=notes)
+                total_cost += sum(spent)
+                shots = plan["shots"] = shot_design.finish(plan, beats)
+                print(f"  [OK] {len(shots)} shots for {sid}, "
+                      f"{len(plan['problems'])} open problems")
+                for problem in plan["problems"]:
+                    print(f"    [WARN] {problem}")
+
+                self._save_plan(chapter_id, sid, plan, preview)
+                all_shots.extend(shots)
+                if preview:
+                    continue
 
                 # Save shot files with recording references
+                self._set_aside_shots(chapter_id, sid)
                 self._save_shots(chapter_id, sid, shots, recordings_map)
-                all_shots.extend(shots)
+
+        if dry_run or preview:
+            _progress(100, "Dry run complete" if dry_run else "Preview saved")
+            return {"status": "dry_run" if dry_run else "preview",
+                    "shots": len(all_shots), "cost": total_cost}
 
         # Update chapter production count
         chapter["production"]["total_shots"] = len(all_shots)
@@ -1268,6 +1321,60 @@ class CinematographerStage(PipelineStage):
         # No scene markers found — return the full screenplay
         return screenplay
 
+    def _load_alignment(self, recording: dict) -> Optional[dict]:
+        path = self.project._path(recording["audio_ref"] + ".alignment.json")
+        return self.project._load(path) if path.exists() else None
+
+    def apply_preview(self, chapter_id: str, scene_id: str = None) -> dict:
+        """Make the reviewed preview the chapter's shot list. No API calls.
+        Earlier shots move to shots_previous/ with their images and video."""
+        scene_id = scene_id or f"{chapter_id}_sc01"
+        suffix = "" if scene_id == f"{chapter_id}_sc01" else f"_{scene_id}"
+        plan = self.project._load(self.project._path(
+            "chapters", chapter_id, f"shot_plan_preview{suffix}.json"))
+        if plan["problems"]:
+            raise ValueError(f"Preview still has {len(plan['problems'])} "
+                             f"problems: {plan['problems'][:3]}")
+        self._save_plan(chapter_id, scene_id, plan, preview=False)
+        self._set_aside_shots(chapter_id, scene_id)
+        self._save_shots(chapter_id, scene_id, plan["shots"])
+        chapter = self.project.load_chapter(chapter_id)
+        chapter["production"]["total_shots"] = len(plan["shots"])
+        self.project.save_chapter(chapter_id, chapter)
+        return {"status": "applied", "shots": len(plan["shots"])}
+
+    def _save_plan(self, chapter_id: str, scene_id: str, plan: dict,
+                   preview: bool):
+        """Keep the reasoning: plan as JSON, a page to read, a sheet to import."""
+        name = "shot_plan_preview" if preview else "shot_plan"
+        if scene_id != f"{chapter_id}_sc01":
+            name += f"_{scene_id}"
+        base = self.project._path("chapters", chapter_id)
+        self.project._save(base / f"{name}.json", {"scene_id": scene_id, **plan})
+        (base / f"{name}.md").write_text(
+            shot_design.to_markdown(plan, scene_id), encoding="utf-8")
+        (base / f"{name}.csv").write_text(
+            shot_design.to_csv(plan, scene_id), encoding="utf-8-sig")
+        print(f"  Plan saved: {base / name}.md")
+
+    def _set_aside_shots(self, chapter_id: str, scene_id: str):
+        """Move a scene's earlier shots (with their images and video) out of
+        the way instead of overwriting them."""
+        old = sorted(self.project._path("chapters", chapter_id, "shots")
+                     .glob(f"{scene_id}_sh*"))
+        if not old:
+            return
+        keep = self.project._path("chapters", chapter_id, "shots_previous",
+                                  datetime.now().strftime("%Y%m%d-%H%M%S"))
+        keep.mkdir(parents=True)
+        index = self.project._path("chapters", chapter_id, "shots",
+                                   "_index.json")
+        if index.exists():
+            (keep / "_index.json").write_bytes(index.read_bytes())
+        for folder in old:
+            folder.rename(keep / folder.name)
+        print(f"  Earlier shots moved to {keep}")
+
     def _save_shots(self, chapter_id: str, scene_id: str, shots: list,
                     recordings_map: dict = None):
         """Save shot schemas and index for a scene.
@@ -1281,8 +1388,8 @@ class CinematographerStage(PipelineStage):
             shot_id = f"{scene_id}_sh{str(shot_number).zfill(3)}"
 
             # Build audio recording references from dialogue lines
-            audio_lines = []
-            if recordings_map:
+            audio_lines = list(shot_data.get("audio_slices", []))
+            if recordings_map and not audio_lines:
                 for dialogue_text in shot_data.get("dialogue_lines_covered", []):
                     key = dialogue_text[:100]
                     rec = recordings_map.get(key)
@@ -1306,6 +1413,9 @@ class CinematographerStage(PipelineStage):
                 "shot_number": shot_number,
                 "label": shot_data.get("label", ""),
                 "status": "generated",
+                "set_id": shot_data.get("set_id"),
+                "duration_sec": shot_data.get("duration_sec"),
+                "story": shot_data.get("story", {}),
                 "cinematic": {
                     "shot_type": shot_data.get("shot_type", "medium"),
                     "framing": shot_data.get("framing", "medium_shot"),
@@ -1396,8 +1506,28 @@ class CinematographerStage(PipelineStage):
 
 class StoryboardStage(PipelineStage):
 
+    # Fallback realistic style used when realistic_mode=True AND the
+    # project's world_bible.visual_style is stylized (e.g. pen-and-ink)
+    # rather than photorealistic. LoRAs trained on PBR mesh renders live
+    # in a photorealistic distribution, so Pass A must match that.
+    # If world_bible.visual_style is already photorealistic, we use it
+    # verbatim so the world's palette/lighting/production design apply
+    # to character backgrounds.
+    REALISTIC_STYLE_FALLBACK = (
+        "cinematic film still, natural lighting, warm golden hour, "
+        "photorealistic, detailed skin and fabric, sharp focus, "
+        "ancient Mesopotamian production design, epic rich earth tones"
+    )
+
+    _PHOTOREALISTIC_HINTS = (
+        "photorealistic", "film still", "photograph", "photo-realistic",
+        "cinematic still", "realistic render",
+    )
+
     def run(self, chapter_id: str, dry_run: bool = False,
-            force: bool = False, progress_callback=None) -> dict:
+            force: bool = False, realistic_mode: bool = False,
+            style_override: Optional[str] = None,
+            progress_callback=None) -> dict:
         # GPU-heavy (ComfyUI SDXL, per-shot). Fail fast if something
         # else is already using the GPU — the error surfaces the
         # blocker to the caller.
@@ -1406,15 +1536,21 @@ class StoryboardStage(PipelineStage):
             with gpu_exclusive(f"storyboard:{chapter_id}", blocking=False):
                 return self._run_locked(
                     chapter_id=chapter_id, dry_run=dry_run,
-                    force=force, progress_callback=progress_callback,
+                    force=force, realistic_mode=realistic_mode,
+                    style_override=style_override,
+                    progress_callback=progress_callback,
                 )
         return self._run_locked(
             chapter_id=chapter_id, dry_run=dry_run,
-            force=force, progress_callback=progress_callback,
+            force=force, realistic_mode=realistic_mode,
+            style_override=style_override,
+            progress_callback=progress_callback,
         )
 
     def _run_locked(self, chapter_id: str, dry_run: bool = False,
-                    force: bool = False, progress_callback=None) -> dict:
+                    force: bool = False, realistic_mode: bool = False,
+                    style_override: Optional[str] = None,
+                    progress_callback=None) -> dict:
         def _progress(pct, msg, cost=0.0):
             if progress_callback:
                 progress_callback(pct, msg, cost)
@@ -1488,19 +1624,57 @@ class StoryboardStage(PipelineStage):
         if character_visuals:
             print(f"  Character visuals loaded: {list(character_visuals.keys())}")
 
-        # Load visual style from world bible, then adapt for storyboard:
-        # strip photorealistic medium terms, prepend pen/ink/marker medium,
-        # keep scene elements (lighting, palette, production design).
-        from apis.prompt_builder import adapt_style_for_storyboard
-        visual_style = ""
+        # Load sets for this chapter so per-shot set_id can be resolved to a
+        # full set description (architecture, lighting, palette, props) inside
+        # the prompt builder. Without this, the SETTING block of each prompt
+        # is empty and storyboards lose place-consistency across shots.
+        set_visuals = {}
         try:
-            wb = self.project.load_world_bible()
-            bible = wb.get("world_bible", wb)
-            visual_style = bible.get("visual_style", "")
+            sets_data = self.project.load_sets(chapter_id)
+            for s in sets_data.get("sets", []):
+                if s.get("set_id"):
+                    set_visuals[s["set_id"]] = s
+            if set_visuals:
+                print(f"  Sets loaded: {len(set_visuals)} ({list(set_visuals.keys())})")
         except FileNotFoundError:
             pass
-        visual_style = adapt_style_for_storyboard(visual_style)
-        print(f"  Visual style: {visual_style[:100]}...")
+
+        # Load world_bible.visual_style once for all modes.
+        from apis.prompt_builder import adapt_style_for_storyboard
+        wb_visual_style = ""
+        try:
+            wb = self.project.load_world_bible()
+            wb_visual_style = wb.get("world_bible", wb).get("visual_style", "")
+        except FileNotFoundError:
+            pass
+
+        # Visual style for Pass A output.
+        # - style_override:   explicit caller override wins
+        # - realistic_mode:   use world_bible.visual_style verbatim if it's
+        #                     already photorealistic (so backgrounds inherit
+        #                     the world's palette/lighting/production design).
+        #                     Otherwise fall back to a generic realistic style.
+        # - default:          adapt world_bible.visual_style to the pen/ink
+        #                     storyboard medium (legacy single-pass behavior).
+        if style_override:
+            visual_style = style_override
+            print(f"  Visual style (override): {visual_style[:100]}...")
+        elif realistic_mode:
+            is_photoreal = any(
+                hint in wb_visual_style.lower()
+                for hint in self._PHOTOREALISTIC_HINTS
+            )
+            if is_photoreal and wb_visual_style.strip():
+                visual_style = wb_visual_style
+                print(f"  Visual style (realistic, from world_bible): "
+                      f"{visual_style[:100]}...")
+            else:
+                visual_style = self.REALISTIC_STYLE_FALLBACK
+                print(f"  Visual style (realistic fallback — world_bible "
+                      f"visual_style is stylized): {visual_style[:100]}...")
+        else:
+            visual_style = adapt_style_for_storyboard(wb_visual_style)
+            print(f"  Visual style (world_bible adapted): {visual_style[:100]}...")
 
         _progress(10, f"Found {len(all_shots)} shots to storyboard")
 
@@ -1566,6 +1740,7 @@ class StoryboardStage(PipelineStage):
                 character_visuals=character_visuals,
                 visual_style=visual_style,
                 force=force,
+                set_visuals=set_visuals,
             )
             # Pass character LoRAs and common seed to ComfyUI client
             if api_name == "comfyui":
@@ -1602,6 +1777,34 @@ class StoryboardStage(PipelineStage):
                     if result.get("loras_used"):
                         shot["storyboard"]["generation_meta"]["loras_used"] = result["loras_used"]
                     self.project.save_shot(chapter_id_local, scene_id, shot_id, shot)
+
+                    # When in realistic_mode, snapshot storyboard.png to
+                    # storyboard_realistic.png so Pass B has a canonical
+                    # realistic source that never gets corrupted by
+                    # subsequent Pass B runs. Clean separation: realistic
+                    # source is owned by Pass A; Pass B only writes
+                    # storyboard.png.
+                    if realistic_mode:
+                        import shutil as _shutil_cp
+                        shot_dir = self.project._path(
+                            "chapters", chapter_id_local, "shots", shot_id
+                        )
+                        for name in ("storyboard.png", "storyboard_vertical.png"):
+                            src = shot_dir / name
+                            dst = shot_dir / name.replace(
+                                ".png", "_realistic.png"
+                            ).replace("_vertical_realistic", "_realistic_vertical")
+                            # Target names: storyboard_realistic.png,
+                            # storyboard_realistic_vertical.png
+                            if name == "storyboard.png":
+                                dst = shot_dir / "storyboard_realistic.png"
+                            else:
+                                dst = shot_dir / "storyboard_realistic_vertical.png"
+                            if src.exists():
+                                try:
+                                    _shutil_cp.copy2(str(src), str(dst))
+                                except Exception as _e:
+                                    print(f"    [WARN] realistic snapshot failed for {shot_id}: {_e}")
                     cost = result.get("cost_usd", 0.0)
                     if cost > 0:  # Skip ledger for free local generation (ComfyUI)
                         self.costs.record(api_name, cost,
@@ -2520,6 +2723,511 @@ class PropsAndStagingStage(PipelineStage):
 # ------------------------------------------------------------------
 # Stage: Diversify Split Storyboards
 # ------------------------------------------------------------------
+
+class StylizeStoryboardsStage(PipelineStage):
+    """
+    Post-production style pass (Pass B).
+
+    Takes each shot's already-generated ``storyboard.png`` (produced by
+    StoryboardStage — treated as the realistic baseline) and re-renders it
+    through SDXL img2img with the project's target ``visual_style`` applied.
+    Same for ``storyboard_vertical.png``.
+
+    File layout after this stage runs on a shot:
+      chapters/<ch>/shots/<shot_id>/storyboard_realistic.png  <- Pass A (backup)
+      chapters/<ch>/shots/<shot_id>/storyboard.png            <- Pass B (styled)
+      chapters/<ch>/shots/<shot_id>/storyboard_realistic_vertical.png
+      chapters/<ch>/shots/<shot_id>/storyboard_vertical.png
+
+    Rationale: character LoRAs trained on clean PBR renders fight a
+    stylized visual_style at generation time. Generating realistic first
+    (LoRA territory) and stylizing after (no LoRA, img2img whole image)
+    decouples likeness from aesthetic — style becomes a render-time config.
+
+    GPU-bound; acquires gpu_exclusive.
+    """
+
+    # Chosen empirically on sh006/sh021 multi-char shots:
+    #   - 0.70 denoise keeps enough of Pass A composition
+    #   - 0.60 LoRA holds outfit/identity without going photoreal
+    # ControlNet turned off: Canny internal edges were overriding LoRA's
+    # learned face features and producing flatter output.
+    DEFAULT_DENOISE = 0.70
+    STYLIZE_LORA_WEIGHT = 0.60
+    USE_CONTROLNET = False  # toggle if re-enabling ControlNet Union
+
+    # Pass B prompt template — pen-and-ink + period cues ONLY. Style
+    # tokens are weighted HIGH and repeated at the end because SDXL
+    # needs heavy style reinforcement to overcome photoreal features
+    # in the input image. Observed: without double-anchoring, style
+    # outcome is seed-dependent — some seeds yield pen-and-ink, others
+    # fall back to photoreal at the same denoise/prompt.
+    # Full original adapt_style_for_storyboard() prefix — the STORYBOARD_MEDIUM
+    # constant + world_bible.visual_style's preserved elements. This is what
+    # the single-pass path used to produce and what the user judges "original
+    # quality." Pen-literalization isn't a risk anymore because:
+    #   - Pass A writes canonical storyboard_realistic.png (never overwritten
+    #     by Pass B), so Pass B's input is a FRESH realistic image with no
+    #     pre-existing pen pixels.
+    #   - Negative prompt no longer contains "pen" / "quill" / "stylus",
+    #     so those tokens in the positive actually function as style cues.
+    # "Pen" word spawns literal pens even with clean input — SDXL takes it
+    # as a noun reliably. "Ink and marker" preserves the painterly style
+    # semantics without the trap. Keep the rest of the original vocab.
+    STYLIZE_PROMPT_TEMPLATE = (
+        "(Ink and marker storyboard illustration:1.5), "
+        "(bold confident linework, detailed ink crosshatching, ink hatching texture on fabric:1.3), "
+        "rich saturated color washes, vivid marker color, "
+        "cinematic composition, film pre-production concept art style, "
+        "warm golden-hour lighting, epic ancient Mesopotamian production design, "
+        "dramatic composition, rich earth-tone color palette, "
+        "volumetric shading, painted concept art quality. "
+        "{action}"
+    )
+    STYLIZE_NEGATIVE_EXTRA = (
+        "photorealistic, photo, film still, cinematic, 3D render, CGI, "
+        "realistic lighting, depth of field, smooth gradient, soft lighting, "
+        "photographic, modern, contemporary, office, desk, writing, "
+        "tattoos, body paint, tribal markings, face tattoos, skin art, "
+        "Egyptian, hieroglyphs, pharaoh, pyramid, "
+        "naked warrior, beggar, barbarian, fantasy warrior, loincloth, "
+        # anatomy — img2img frequently adds spurious hands/fingers
+        "extra hand, third hand, duplicate hand, disembodied hand, "
+        "floating hand, extra arm, third arm, duplicate arm, "
+        "extra fingers, six fingers, malformed hands, anatomy error, "
+        "deformed anatomy, mutated limbs, misplaced hand, "
+        # Literal pen objects: positive prompt uses "Ink and marker"
+        # (not "Pen, ink, and marker") to avoid the noun trap — SDXL
+        # paints a literal pen into a hand whenever "pen" appears in
+        # positive, regardless of other context. Negative reinforces.
+        "pen, pens, fountain pen, quill, stylus, writing implement, pencil"
+    )
+
+    def run(
+        self,
+        chapter_id: str,
+        shot_id: Optional[str] = None,
+        denoise: Optional[float] = None,
+        dry_run: bool = False,
+        force: bool = False,
+        progress_callback=None,
+    ) -> dict:
+        if not dry_run:
+            from core.gpu_lock import gpu_exclusive
+            with gpu_exclusive(f"stylize:{chapter_id}", blocking=False):
+                return self._run_locked(
+                    chapter_id=chapter_id, shot_id=shot_id,
+                    denoise=denoise, dry_run=dry_run, force=force,
+                    progress_callback=progress_callback,
+                )
+        return self._run_locked(
+            chapter_id=chapter_id, shot_id=shot_id,
+            denoise=denoise, dry_run=dry_run, force=force,
+            progress_callback=progress_callback,
+        )
+
+    def _run_locked(
+        self,
+        chapter_id: str,
+        shot_id: Optional[str] = None,
+        denoise: Optional[float] = None,
+        dry_run: bool = False,
+        force: bool = False,
+        progress_callback=None,
+    ) -> dict:
+        def _progress(pct, msg, cost=0.0):
+            if progress_callback:
+                progress_callback(pct, msg, cost)
+
+        print(f"\n{'-'*55}")
+        print(f"  STAGE: Stylize Storyboards (Pass B) — {chapter_id}"
+              + (f" / {shot_id}" if shot_id else "")
+              + (" [force]" if force else ""))
+        print(f"{'-'*55}")
+
+        denoise = denoise if denoise is not None else self.DEFAULT_DENOISE
+        # In generate_with_style_guide, fidelity = 1.0 - denoise
+        fidelity = max(0.05, min(0.95, 1.0 - denoise))
+        print(f"  Denoise: {denoise:.2f}  (fidelity {fidelity:.2f})")
+
+        # Load target visual_style and adapt to the storyboard medium —
+        # same transform the storyboard stage applies. This turns
+        # "photorealistic cinematic" into the pen/ink/marker target.
+        from apis.prompt_builder import adapt_style_for_storyboard
+        try:
+            wb = self.project.load_world_bible()
+            raw_style = (
+                wb.get("world_bible", wb).get("visual_style", "").strip()
+            )
+        except FileNotFoundError:
+            raw_style = ""
+        visual_style = adapt_style_for_storyboard(raw_style)
+        if not visual_style:
+            print("  [FAIL] No visual_style in world_bible — nothing to apply")
+            _progress(100, "No visual_style")
+            return {"status": "no_visual_style"}
+        print(f"  Target style: {visual_style[:100]}...")
+
+        # Gather target shots
+        if shot_id:
+            shots = self._single_shot_target(chapter_id, shot_id)
+        else:
+            shots = self._all_chapter_shots(chapter_id)
+
+        if not shots:
+            print("  No shots found.")
+            _progress(100, "No shots")
+            return {"status": "no_shots"}
+
+        print(f"  {len(shots)} shot(s) to stylize")
+        if dry_run:
+            print("  DRY RUN — no generation")
+            _progress(100, "Dry run")
+            return {"status": "dry_run", "shots": len(shots)}
+
+        from apis.comfyui import ComfyUIClient, ComfyUIError
+        from apis.prompt_builder import (
+            build_negative_prompt, gender_negative_terms, build_storyboard_prompt,
+        )
+        import shutil as _shutil
+
+        # Character visuals for inline descriptions in the Pass B prompt
+        character_visuals = {}
+        visuals_path = self.project._path("characters", "visual_tags.json")
+        if visuals_path.exists():
+            try:
+                character_visuals = self._load_json_safe(visuals_path).get("characters", {})
+            except Exception:
+                pass
+
+        # Character LoRAs — applied at LOW weight so Pass B anchors identity
+        # (face, build, outfit) without dragging the stylization back toward
+        # the LoRA's realistic training distribution.
+        character_loras = self._load_character_loras() if hasattr(self, "_load_character_loras") else {}
+
+        results = []
+        stylized = 0
+        skipped = 0
+
+        with ComfyUIClient() as client:
+            # Verify LoRAs exist in ComfyUI (mirror StoryboardStage logic)
+            verified_loras = {}
+            if character_loras:
+                available = set(client.get_available_loras() or [])
+                for cid, cfg in character_loras.items():
+                    fn = cfg.get("safetensors_name") or cfg.get("file", "")
+                    if fn in available:
+                        verified_loras[cid] = cfg
+                character_loras = verified_loras
+                if character_loras:
+                    print(f"  LoRAs available for Pass B anchoring: "
+                          f"{list(character_loras.keys())}")
+
+            for i, shot in enumerate(shots):
+                sid = shot["shot_id"]
+                _progress(
+                    int(2 + 96 * (i / max(1, len(shots)))),
+                    f"[{i+1}/{len(shots)}] {sid}",
+                )
+
+                shot_dir = (
+                    self.project._path("chapters", chapter_id, "shots", sid)
+                )
+                sb = shot_dir / "storyboard.png"
+                sbv = shot_dir / "storyboard_vertical.png"
+                realistic_h = shot_dir / "storyboard_realistic.png"
+                realistic_v = shot_dir / "storyboard_realistic_vertical.png"
+
+                stylized_meta = (
+                    shot.get("storyboard", {}).get("stylized_at")
+                )
+                if stylized_meta and not force:
+                    skipped += 1
+                    results.append({"shot_id": sid, "status": "already_stylized"})
+                    continue
+
+                if not sb.exists() or sb.stat().st_size < 1000:
+                    skipped += 1
+                    results.append({"shot_id": sid, "status": "no_input"})
+                    continue
+
+                # Pass B NEVER overwrites storyboard_realistic.png — that
+                # file is canonical, written only by Pass A. If it exists,
+                # trust it as the realistic source. If missing, seed it
+                # from current storyboard.png (one-time seed assumes
+                # Pass A was just run and storyboard.png is realistic).
+                # Overwriting with force=True previously corrupted the
+                # canon by copying stylized output into it.
+                if not realistic_h.exists():
+                    _shutil.copy2(str(sb), str(realistic_h))
+                if sbv.exists() and not realistic_v.exists():
+                    _shutil.copy2(str(sbv), str(realistic_v))
+
+                # Pass-B prompt: pen-and-ink (double-anchored) + period +
+                # scene action + MINIMAL identity tokens per character.
+                # Minimal = hair/beard color + one essential garment keyword
+                # (tunic color, not "sleeveless brown wool" — that's photoreal).
+                # Identity tokens come from per-character `stylize_tokens` if
+                # set, otherwise we derive from visual_tag heuristically.
+                scene_prompt = (
+                    shot.get("storyboard", {}).get("storyboard_prompt", "")
+                ).rstrip(". ")
+
+                id_clauses = []
+                for entry in shot.get("characters_in_frame", []):
+                    cid = (entry.get("character_id") if isinstance(entry, dict)
+                           else str(entry)).lower()
+                    vis = character_visuals.get(cid)
+                    if not vis:
+                        continue
+                    name = vis.get("display_name", cid.title())
+                    tokens = vis.get("stylize_tokens", "").strip()
+                    if not tokens:
+                        # Fallback: build a minimal identity descriptor from
+                        # canonical fields, stripping photoreal-adjacent words.
+                        tokens = self._minimal_identity(cid, vis)
+                    if tokens:
+                        id_clauses.append(f"{name}: {tokens}")
+
+                id_text = ". ".join(id_clauses)
+                action_with_ids = (
+                    f"{scene_prompt}. {id_text}" if id_text else scene_prompt
+                )
+                prompt = self.STYLIZE_PROMPT_TEMPLATE.format(action=action_with_ids)
+
+                # Pick LoRAs for this shot + pin to the LOW stylize weight
+                shot_loras = []
+                for entry in shot.get("characters_in_frame", []):
+                    cid = (entry.get("character_id") if isinstance(entry, dict)
+                           else str(entry)).lower()
+                    if cid in character_loras:
+                        cfg = dict(character_loras[cid])
+                        cfg["weight"] = self.STYLIZE_LORA_WEIGHT
+                        shot_loras.append(cfg)
+
+                _gneg = gender_negative_terms(shot, character_visuals)
+                neg = build_negative_prompt(_gneg) + ", " + self.STYLIZE_NEGATIVE_EXTRA
+
+                # Lock the seed to the project's common_seed so Pass B is
+                # deterministic. Without this, seed-dependent variance lets
+                # some shots drift to photoreal while others stylize cleanly.
+                comfyui_cfg = self.project.get_api_config("comfyui")
+                gen_seed = comfyui_cfg.get("common_seed")
+
+                try:
+                    # Plain img2img (no ControlNet). Canny was drifting
+                    # LoRA face features via internal edges. Pass A
+                    # canonical realistic input + moderate denoise (0.70)
+                    # + strong LoRA (0.60) keeps identity, rich vocab
+                    # gives painted concept-art quality.
+                    client.generate_img2img(
+                        prompt=prompt,
+                        input_image_path=str(realistic_h),
+                        output_path=str(sb),
+                        denoise=denoise,
+                        width=1344, height=768,
+                        negative_prompt=neg,
+                        lora_configs=shot_loras or None,
+                        seed=gen_seed,
+                    )
+                    if realistic_v.exists():
+                        client.generate_img2img(
+                            prompt=prompt,
+                            input_image_path=str(realistic_v),
+                            output_path=str(sbv),
+                            denoise=denoise,
+                            width=768, height=1344,
+                            negative_prompt=neg,
+                            lora_configs=shot_loras or None,
+                            seed=gen_seed,
+                        )
+                    stylized += 1
+                    sb_meta = shot.setdefault("storyboard", {})
+                    sb_meta["stylized_at"] = datetime.now().isoformat()
+                    sb_meta["stylized_denoise"] = denoise
+                    # Persist (scene_id needed for writer)
+                    scene_id = "_".join(sid.split("_")[:2])
+                    self.project.save_shot(chapter_id, scene_id, sid, shot)
+                    results.append({"shot_id": sid, "status": "stylized"})
+                except (ComfyUIError, Exception) as e:
+                    results.append({"shot_id": sid, "status": "failed",
+                                     "error": str(e)[:200]})
+                    print(f"  [FAIL] {sid}: {e}")
+
+        _progress(100, f"Stylized {stylized}/{len(shots)} shots")
+        print(f"\n  [OK] Pass B done: {stylized} stylized, {skipped} skipped, "
+              f"{len(shots) - stylized - skipped} failed")
+        return {
+            "status": "complete",
+            "chapter_id": chapter_id,
+            "total": len(shots),
+            "stylized": stylized,
+            "skipped": skipped,
+            "failed": len(shots) - stylized - skipped,
+            "results": results,
+        }
+
+    def _single_shot_target(self, chapter_id: str, shot_id: str) -> list:
+        scene_id = "_".join(shot_id.split("_")[:2])
+        try:
+            shot = self.project.load_shot(chapter_id, scene_id, shot_id)
+            shot["chapter_id"] = chapter_id
+            return [shot]
+        except FileNotFoundError:
+            return []
+
+    def _all_chapter_shots(self, chapter_id: str) -> list:
+        out = []
+        for scene_id in self._get_scene_ids(chapter_id):
+            try:
+                index = self.project.load_shot_index(chapter_id, scene_id)
+                for summary in index["shots"]:
+                    try:
+                        shot = self.project.load_shot(
+                            chapter_id, scene_id, summary["shot_id"]
+                        )
+                        shot["chapter_id"] = chapter_id
+                        out.append(shot)
+                    except FileNotFoundError:
+                        pass
+            except FileNotFoundError:
+                pass
+        return out
+
+    def _load_json_safe(self, path) -> dict:
+        """Wrapper around project._load that never raises."""
+        try:
+            return self.project._load(path)
+        except Exception:
+            return {}
+
+    # Photoreal-cue words we strip when deriving minimal identity tokens
+    # from visual_tag / costume_default. Everything else passes through.
+    _PHOTOREAL_WORDS = re.compile(
+        r"\b("
+        r"weathered|calloused|wrinkled|sinewy|muscular build|muscular|"
+        r"stocky|gaunt|undernourished|sleeveless|wool|linen|leather|"
+        r"olive skin|brown eyes|hazel eyes|warm brown eyes|tired \w+ eyes|"
+        r"graceful hands?|delicate|angular face|face|hands?|"
+        r"worn|dark stubble|builder|maker|musician|chariot|"
+        r"thick|wide|narrow|medium|close[- ]up|full body|shot|view|"
+        r"standing|sitting|holding|carrying|"
+        r"male|female|man|woman|year[- ]?old|"
+        r"\d+[- ]year[- ]?old|\d+yo"
+        r")\b",
+        re.IGNORECASE,
+    )
+
+    def _minimal_identity(self, cid: str, vis: dict) -> str:
+        """
+        Build a terse identity descriptor for Pass B — hair, beard, one
+        garment cue — stripping photoreal-adjacent words that have been
+        shown to override the pen-and-ink style intent.
+        """
+        bits = []
+        tag = (vis.get("visual_tag") or "").lower()
+
+        # Hair
+        if "short" in tag and ("dark" in tag or "black" in tag) and "hair" in tag:
+            bits.append("short dark hair")
+        elif "sandy" in tag:
+            bits.append("short sandy hair")
+        elif "auburn" in tag:
+            bits.append("short auburn hair")
+
+        # Beard
+        if "full dark beard" in tag or "dark beard" in tag:
+            bits.append("full dark beard")
+        elif "stubble" in tag:
+            bits.append("dark stubble")
+        elif "clean-shaven" in tag:
+            bits.append("clean-shaven")
+
+        # One garment keyword from costume_default
+        costume = (vis.get("costume_default") or "").lower()
+        if "apron" in costume:
+            bits.append("brown tunic with leather apron")
+        elif "sash" in costume:
+            bits.append("brown tunic with cream striped sash")
+        elif "tunic" in costume:
+            bits.append("brown tunic")
+
+        return ", ".join(bits)
+
+    def _load_character_loras(self) -> dict:
+        """
+        Load character LoRA configurations. Mirrors StoryboardStage's
+        implementation so both stages share the same resolution logic.
+        Returns dict of { char_id: { file, safetensors_name, trigger_word, weight } }
+        Only includes characters whose LoRA safetensors file exists on disk.
+        """
+        loras = {}
+        default_weight = (
+            self.project.get_api_config("comfyui")
+            .get("lora_default_weight", 0.8)
+        )
+        for cid in self.project.get_all_character_ids():
+            try:
+                char_data = self.project.load_character(cid)
+            except FileNotFoundError:
+                continue
+            lora_info = char_data.get("assets", {}).get("lora", {})
+            lora_file = lora_info.get("file", "")
+            safetensors_name = lora_info.get("safetensors_name", "")
+            if not lora_file and not safetensors_name:
+                continue
+            if lora_file:
+                lora_path = self.project._path(lora_file)
+                if not lora_path.exists():
+                    continue
+            loras[cid] = {
+                "file": safetensors_name or Path(lora_file).name,
+                "safetensors_name": safetensors_name or Path(lora_file).name,
+                "trigger_word": lora_info.get("trigger_word", f"{cid}_char"),
+                "weight": lora_info.get("weight", default_weight),
+            }
+        return loras
+
+
+class ChapterVideoStage(PipelineStage):
+    """
+    Stitch a chapter's stylized vertical storyboards into a single mp4
+    with dialogue audio laid over each shot. CPU-only (ffmpeg), no GPU
+    contention — safe to run while ComfyUI is busy.
+
+    Output: projects/<proj>/chapters/<ch>/chapter_preview_vertical.mp4
+    """
+
+    def run(
+        self,
+        chapter_id: str,
+        width: int = 1080,
+        height: int = 1920,
+        dry_run: bool = False,
+        progress_callback=None,
+    ) -> dict:
+        def _progress(pct, msg, cost=0.0):
+            if progress_callback:
+                progress_callback(pct, msg, cost)
+
+        print(f"\n{'-'*55}")
+        print(f"  STAGE: Chapter Video Stitch — {chapter_id}")
+        print(f"{'-'*55}")
+
+        if dry_run:
+            _progress(100, "Dry run")
+            return {"status": "dry_run"}
+
+        from utils.stitch_chapter_video import stitch_chapter
+        result = stitch_chapter(
+            project_root=Path(self.project.root),
+            chapter_id=chapter_id,
+            width=width,
+            height=height,
+            progress_callback=_progress,
+        )
+        return result
+
 
 class DiversifyStoryboardsStage(PipelineStage):
     """For shots flagged as split continuations (ids ending in a

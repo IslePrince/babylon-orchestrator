@@ -124,23 +124,48 @@ def _norm(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", " ", text.lower()).strip()
 
 
-def time_beats(beats: list, recordings: list) -> None:
-    """Give each piece its start/end inside its recording (by word share)."""
-    by_text = {}
+def _word_starts(text: str, alignment: dict):
+    """Start/end second of every spoken word, or None if they don't match."""
+    timed = [(tok, w["start"], w["end"]) for w in alignment.get("words", [])
+             if w.get("start") is not None
+             for tok in _norm(w["word"].replace("'", "")).split()]
+    said = _norm(text.replace("'", "")).split()
+    return timed if [t[0] for t in timed] == said else None
+
+
+def time_beats(beats: list, recordings: list, load_alignment=None) -> list:
+    """Give each piece its start/end inside its recording.
+
+    load_alignment(recording) returns the word timings saved beside the mp3
+    (or None). With them the cuts fall in the real pauses. Without them the
+    seconds are shared out by word count, and the manifest's own duration can
+    be a word-count guess. Returns the recordings timed by guesswork.
+    """
+    by_text, guessed = {}, []
     for rec in recordings or []:
         by_text.setdefault(_norm(rec["text"]), rec)
     for b in beats:
         if b["type"] != "dialogue":
             continue
         rec = by_text.get(_norm(b["text"]))
-        words = sum(len(p["text"].split()) for p in b["pieces"])
-        total = rec["duration_sec"] if rec else words / WORDS_PER_SEC
-        t = 0.0
-        for p in b["pieces"]:
-            dur = total * len(p["text"].split()) / max(words, 1)
-            p.update(start=round(t, 2), end=round(t + dur, 2),
-                     recording=rec)
-            t += dur
+        align = load_alignment(rec) if rec and load_alignment else None
+        timed = _word_starts(b["text"], align) if align else None
+        if timed:
+            cuts, n = [0.0], 0
+            for p in b["pieces"][:-1]:
+                n += len(_norm(p["text"].replace("'", "")).split())
+                quiet_from, voice_at = timed[n - 1][2], timed[n][1]
+                cuts.append(max(quiet_from, voice_at - 0.08))
+            cuts.append(align["duration_sec"])
+        else:
+            guessed.append(rec["recording_id"] if rec else f"beat {b['id']}")
+            sizes = [len(p["text"].split()) for p in b["pieces"]]
+            total = rec["duration_sec"] if rec else sum(sizes) / WORDS_PER_SEC
+            cuts = [total * sum(sizes[:k]) / sum(sizes)
+                    for k in range(len(sizes) + 1)]
+        for p, a, z in zip(b["pieces"], cuts, cuts[1:]):
+            p.update(start=round(a, 3), end=round(z, 3), recording=rec)
+    return guessed
 
 
 def format_beats(beats: list) -> str:
@@ -179,6 +204,7 @@ CHOOSING
 - Eye level is the default and means equals. High or low needs a story reason in `angle_why`.
 - Keep people out of sight until they matter. Let images return changed: the last image should answer the first.
 - Move the camera when something in the scene causes it. Otherwise hold still.
+- `director_notes`, when present, are decisions already made. Follow them over anything above except the limits below.
 - `link` says what carries us over the cut from the previous shot: a look, a sound, a gesture, an object, a contrast.
 - For first appearances, high or low angles and the scene's big moments, `rejected` names a tempting shot and the wrong story it would tell. Otherwise leave it empty.
 
@@ -258,7 +284,8 @@ def apply_edits(plan: dict, fix: dict) -> dict:
     return {**plan, "shots": shots, "left_out": fix["left_out"]}
 
 
-def user_prompt(beats: list, cast: dict, sets: list, world: dict) -> str:
+def user_prompt(beats: list, cast: dict, sets: list, world: dict,
+                notes: str = "") -> str:
     cast_lines = "\n".join(
         f"- {cid}: {c.get('display_name', cid)}" for cid, c in cast.items())
     set_lines = "\n".join(
@@ -266,6 +293,8 @@ def user_prompt(beats: list, cast: dict, sets: list, world: dict) -> str:
         for x in sets) or "- none designed yet; use an empty set_id"
     speech = sum(b["pieces"][-1]["end"] for b in beats
                  if b["type"] == "dialogue")
+    asked = (f"\n<director_notes>\n{notes.strip()}\n</director_notes>\n"
+             if notes.strip() else "")
     return f"""<scene>
 {format_beats(beats)}
 </scene>
@@ -281,7 +310,7 @@ def user_prompt(beats: list, cast: dict, sets: list, world: dict) -> str:
 <world>
 {json.dumps(world, ensure_ascii=False)}
 </world>
-
+{asked}
 Recorded speech in this scene: {speech:.0f} seconds. Make the shot list."""
 
 
@@ -314,7 +343,7 @@ def _ask(client, user: str, fmt: dict) -> tuple:
 
 
 def design_scene(client, beats: list, cast: dict, sets: list, world: dict,
-                 on_cost=None, max_fixes: int = 3) -> dict:
+                 on_cost=None, max_fixes: int = 3, notes: str = "") -> dict:
     """Plan a scene, then have the model correct whatever check() finds.
 
     on_cost(usd, what) is called after every paid call. The returned plan
@@ -324,7 +353,7 @@ def design_scene(client, beats: list, cast: dict, sets: list, world: dict,
     if missing:
         raise ValueError(f"Speakers missing from the cast: {sorted(missing)}")
     set_ids = [x["set_id"] for x in sets]
-    brief = user_prompt(beats, cast, sets, world)
+    brief = user_prompt(beats, cast, sets, world, notes)
     plan, cost = _ask(client, brief, schema(set_ids))
     if on_cost:
         on_cost(cost, "plan")
@@ -456,8 +485,6 @@ def finish(plan: dict, beats: list) -> list:
             "dialogue_lines_covered": [r["text"] for r in runs],
             "composition_notes": s["blocking"],
             "storyboard_prompt": s["storyboard_prompt"],
-            # Slices are estimated by word share; the alignment pass in
-            # utils/migrate_audio_to_recordings_json.py makes them exact.
             "audio_slices": [{
                 "recording_id": r["rec"]["recording_id"],
                 "character_id": r["rec"]["character_id"],

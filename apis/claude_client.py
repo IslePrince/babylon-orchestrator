@@ -28,14 +28,17 @@ load_dotenv(_env_path, override=True)
 
 class ClaudeClient:
 
-    MODEL = "claude-sonnet-4-20250514"
+    MODEL = "claude-sonnet-5-6"
     MAX_TOKENS = 8192
+    THINKING_ROOM = 16000              # thinking counts against max_tokens
+    PRICE_IN, PRICE_OUT = 2.00, 10.00  # USD per million tokens
 
     def __init__(self):
         api_key = os.getenv("ANTHROPIC_API_KEY", "")
         if not api_key:
             raise EnvironmentError("Missing ANTHROPIC_API_KEY in .env")
         self.client = anthropic.Anthropic(api_key=api_key)
+        self._spent = 0.0              # real cost of the latest request
 
     def __enter__(self):
         return self
@@ -48,9 +51,9 @@ class ClaudeClient:
         system: str,
         user: str,
         max_tokens: int = None,
-        temperature: float = 0.7,
         retries: int = 4,
         retry_delay: float = 5.0,
+        add_to_spent: bool = False,
     ) -> str:
         """Base call with retry logic for transient errors.
 
@@ -60,17 +63,29 @@ class ClaudeClient:
         - 500+ server errors
         - Connection errors
         """
+        if not add_to_spent:
+            self._spent = 0.0
         last_error = None
         for attempt in range(retries):
             try:
-                response = self.client.messages.create(
+                with self.client.messages.stream(
                     model=self.MODEL,
-                    max_tokens=max_tokens or self.MAX_TOKENS,
-                    temperature=temperature,
+                    max_tokens=((max_tokens or self.MAX_TOKENS)
+                                + self.THINKING_ROOM),
+                    output_config={"effort": "medium"},
                     system=system,
                     messages=[{"role": "user", "content": user}]
-                )
-                return response.content[0].text
+                ) as stream:
+                    response = stream.get_final_message()
+                self._spent += (
+                    response.usage.input_tokens * self.PRICE_IN
+                    + response.usage.output_tokens * self.PRICE_OUT) / 1e6
+                if response.stop_reason != "end_turn":
+                    raise RuntimeError(
+                        f"Claude stopped early: {response.stop_reason} "
+                        f"(cost so far ${self._spent:.3f})")
+                return "".join(b.text for b in response.content
+                               if b.type == "text")
 
             except anthropic.APIStatusError as e:
                 last_error = e
@@ -111,12 +126,13 @@ class ClaudeClient:
         LLM JSON quirks (trailing commas, single quotes, comments),
         and retries on parse failure."""
         last_error = None
+        self._spent = 0.0
         for attempt in range(1 + retries):
             raw = self._call(
                 system=system + "\n\nRespond ONLY with valid JSON. No markdown, no explanation.",
                 user=user,
                 max_tokens=max_tokens,
-                temperature=0.3
+                add_to_spent=True
             )
             clean = raw.strip()
             # Strip markdown fences
@@ -146,9 +162,8 @@ class ClaudeClient:
         return text
 
     def _estimate_cost(self, input_text: str, output_text: str) -> float:
-        input_tokens = len(input_text.split()) * 1.3
-        output_tokens = len(output_text.split()) * 1.3
-        return round((input_tokens / 1_000_000 * 3.0) + (output_tokens / 1_000_000 * 15.0), 6)
+        """What the latest request really cost (thinking and retries too)."""
+        return round(self._spent, 6)
 
     # ------------------------------------------------------------------
     # World Bible helpers
@@ -491,7 +506,7 @@ Format: standard screenplay format with scene headings, action lines, and dialog
 
         # Use more tokens when adapting real source text
         max_tokens = 12000 if source_text else 8192
-        screenplay = self._call(system, user, max_tokens=max_tokens, temperature=0.7)
+        screenplay = self._call(system, user, max_tokens=max_tokens)
         return screenplay
 
     def revise_screenplay(
@@ -553,9 +568,113 @@ DIRECTOR'S INSTRUCTION:
 
 Apply the director's instruction to the screenplay above. Return the COMPLETE revised screenplay."""
 
-        revised = self._call(system, user, max_tokens=12000, temperature=0.7)
+        revised = self._call(system, user, max_tokens=12000)
         cost = self._estimate_cost(user, revised)
         return {"revised": revised, "_cost_usd": cost}
+
+    # ------------------------------------------------------------------
+    # Set Designer — design a list of reusable sets per chapter
+    # ------------------------------------------------------------------
+
+    def design_sets(
+        self,
+        screenplay_text: str,
+        world_bible: dict,
+        scene_headings: list,
+        chapter_title: str = "",
+    ) -> dict:
+        """Design a coherent, minimal list of distinct sets for a chapter.
+
+        Runs BEFORE the cinematographer so every shot can reference a shared
+        set by ``set_id``. This anchors location consistency: different shots
+        that take place in the same set get the same backgrounds (architecture,
+        lighting, palette, props), while different sets stay visually distinct.
+
+        Args:
+            screenplay_text: Full chapter screenplay markdown.
+            world_bible: Loaded world bible for period/palette/architecture context.
+            scene_headings: List of INT./EXT. heading strings extracted from the
+                screenplay — used as seed candidates so the model can see what
+                locations the writer has already called out.
+            chapter_title: Optional chapter title string for prompt context.
+
+        Returns:
+            {"sets": [{"set_id", "name", "type", "description", "lighting",
+                       "palette", "architecture", "props_present",
+                       "scene_refs", ...}, ...], "_cost_usd": float}
+        """
+        wctx = self._extract_world_context(world_bible)
+        bible = self._unwrap_world_bible(world_bible)
+        visual_lang = bible.get("visual_language", {})
+        lighting_rules = visual_lang.get("lighting", {})
+        palette = visual_lang.get("palette", {})
+
+        system = """You are a film set designer and art director for epic
+historical productions. Given a chapter screenplay and world bible, you design
+a MINIMAL, COHERENT list of distinct sets that cover every scene.
+
+PRINCIPLES:
+1. REUSE before invention. If two scenes could plausibly happen in the same
+   space, design ONE set — don't split a throne room into "throne room day"
+   and "throne room night" (time-of-day is handled per-shot).
+2. Each set must be DISTINCT from the others in architecture, lighting, and
+   palette. A director watching should instantly recognize "we're back in the
+   workshop" vs "we're in the gardens" from a single frame.
+3. Stay in the world bible. Every architectural detail, material, and prop
+   must be period-accurate. No anachronisms.
+4. Don't over-design. 2-6 sets per chapter is typical. One short dialogue
+   chapter might need 1-2 sets. A chase across the city might need 5-6.
+5. Anchor each set with a concrete visual PROPS_PRESENT list — specific
+   objects a set designer would physically place. These become the visual
+   fingerprints the image model latches onto."""
+
+        user = f"""Design the set list for this chapter.
+
+Chapter: {chapter_title or 'Unknown'}
+Period: {wctx.get('period', 'historical')}
+Location: {wctx.get('location', '')}
+Cultural context: {wctx.get('cultural_context', '')}
+
+World palette: {json.dumps(palette, indent=2)}
+Lighting rules: {json.dumps(lighting_rules, indent=2)}
+Forbidden (anachronistic) items: {json.dumps(wctx.get('forbidden_clothing', []))}
+
+Scene headings found in screenplay (seed candidates — you may merge or split):
+{json.dumps(scene_headings, indent=2)}
+
+Screenplay (first 30K chars for context):
+{screenplay_text[:30000]}
+
+Return JSON:
+{{
+  "sets": [
+    {{
+      "set_id": "<snake_case slug, e.g. set_throne_room or set_workshop_interior>",
+      "name": "<Short Human Name, e.g. \\"Royal Throne Room\\">",
+      "type": "<interior|exterior>",
+      "description": "<2-3 sentences: what the space is, its purpose, its atmosphere>",
+      "lighting": "<single sentence: time of day, light sources, mood>",
+      "palette": ["<color term>", "<color term>", "<color term>"],
+      "architecture": "<materials, scale, period-specific construction details>",
+      "props_present": ["<specific object>", "<specific object>", "<specific object>"],
+      "scene_refs": ["<scene heading or scene_id this set is used in>"]
+    }}
+  ]
+}}
+
+RULES:
+- set_id must be snake_case, start with "set_", no spaces or special chars.
+- Return 2-6 sets for most chapters. Only exceed 6 when the screenplay clearly
+  demands it.
+- Every scene in the screenplay must be coverable by one of your sets.
+- palette must be a list of 2-5 short color/material terms, not sentences.
+- props_present must be 3-8 concrete objects (not abstract concepts).
+- Do NOT create duplicate sets that differ only in time of day — time-of-day
+  is a per-shot concern, not a per-set concern."""
+
+        result = self._call_json(system, user, max_tokens=4000)
+        result["_cost_usd"] = self._estimate_cost(user, str(result))
+        return result
 
     # ------------------------------------------------------------------
     # Stage 5: Cinematographer Pass
@@ -571,6 +690,7 @@ Apply the director's instruction to the screenplay above. Return the COMPLETE re
         chapter_id: str,
         character_visuals: dict = None,
         beat_map: str = "",
+        sets: list = None,
     ) -> dict:
         """
         Break a screenplay scene into shots.
@@ -578,8 +698,12 @@ Apply the director's instruction to the screenplay above. Return the COMPLETE re
 
         character_visuals: optional dict from generate_character_visuals() with
         stable visual tags per character for image generation consistency.
+        sets: optional list of set definitions from SetDesignerStage. When
+        provided, the cinematographer MUST assign each shot a ``set_id`` from
+        this list — anchoring location consistency.
         """
         character_visuals = character_visuals or {}
+        sets = sets or []
 
         system = """You are an experienced film cinematographer breaking down screenplay scenes into shot lists.
 For each shot define: shot type, framing, camera movement, depth of field, characters in frame,
@@ -614,6 +738,12 @@ PACING (Walter Murch principle — cut for emotion, not mechanics):
 
 Dialogue beats:
 - ONE shot per dialogue beat. Speaker MUST be in characters_in_frame.
+- LIP-SYNC FRAMING: a talking shot must be close enough for the lip-sync to read.
+  When the speaker's mouth is visible, frame them medium close-up or tighter (their face at least
+  ~1/6 of the frame height). Lip-sync renders at 480p, so in a wide or two-shot the face is ~50 px
+  and the lips don't read. Use two_shot / wide_establishing only while the speaker is off-screen,
+  seen from behind (over_shoulder from behind the speaker), silent, or for a line under ~2 s.
+  Vary the angle WITHIN this range (medium close-up, close-up, over-shoulder onto the speaker).
 - CONT'D beats (same speaker continuing a speech) MUST get a DIFFERENT framing
   than the previous beat (e.g., close-up → medium → over-shoulder → insert of hands/props).
   This is critical for visual variety during long speeches.
@@ -636,21 +766,31 @@ The beat map already splits long speeches into CONT'D sub-beats.
 Do not inflate the shot count beyond the budget with extra padding.
 
 CRITICAL — STORYBOARD PROMPT RULES:
-The "storyboard_prompt" field describes the SCENE ACTION and SETTING for AI image generation.
+The "storyboard_prompt" field describes the SCENE ACTION for AI image generation.
 A separate system automatically injects each character's full physical description and costume,
-so you must NOT include physical descriptions of characters in the storyboard_prompt.
+AND the set's environment description (architecture, lighting, palette, props),
+so you must NOT redescribe characters OR the set in the storyboard_prompt.
 
 Instead:
 - Refer to characters by their NAME (e.g. "Bansir pacing angrily" not "stocky man pacing angrily")
-- Describe the ACTION, EMOTION, SETTING, LIGHTING, and MOOD
-- Include environment details (architecture, props, time of day)
+- Describe the ACTION, EMOTION, BLOCKING, and MOOD only
+- Do NOT redescribe set architecture, lighting, palette, or props — those come from the set definition
 - Do NOT describe what characters look like (age, build, hair, eyes, clothing)
 - Do NOT use generic references like "a man", "two figures", "the woman"
 
-Good: "Bansir pacing angrily in the workshop, half-completed chariot behind him, morning light through doorway"
-Bad: "Stocky 40s man with thick chest hair pacing angrily in workshop"
+Good: "Bansir pacing angrily, fists clenched, his back to a half-completed chariot"
+Bad: "Stocky 40s man pacing angrily in a sunlit workshop with bronze tools and ochre walls"
 
-The character names MUST match the character_ids from characters_in_frame."""
+The character names MUST match the character_ids from characters_in_frame.
+
+CRITICAL — SET ASSIGNMENT (when AVAILABLE SETS is provided):
+- Every shot MUST include a "set_id" field matching one of the available set_ids.
+- Group consecutive shots in the SAME scene under the SAME set_id. Do NOT switch
+  sets shot-to-shot without a scene change. Backgrounds must stay consistent
+  within a scene — different angles of the SAME place, not different places.
+- Pick the set that best matches the scene heading (INT./EXT. + location).
+- If two scenes share a location (e.g. throne room appears in scene 1 and scene 4),
+  reuse the SAME set_id — that's the whole point."""
 
         visual_lang = world_bible.get("visual_language", {})
         lighting_rules = visual_lang.get("lighting", {})
@@ -679,6 +819,27 @@ Stay within the SHOT BUDGET above. Do NOT skip any beats. Do NOT inflate beyond 
 
 """
 
+        # Build set list section (sets is optional — if absent, cinematographer
+        # falls back to legacy freeform setting in storyboard_prompt).
+        sets_section = ""
+        if sets:
+            lines = ["AVAILABLE SETS (you MUST assign each shot a set_id from this list):"]
+            for s in sets:
+                sid = s.get("set_id", "")
+                name = s.get("name", "")
+                stype = s.get("type", "")
+                desc = s.get("description", "") or ""
+                lighting = s.get("lighting", "") or ""
+                first_line = (
+                    f"  - {sid}: {name}"
+                    f"{' (' + stype + ')' if stype else ''}"
+                    f" — {desc}"
+                )
+                if lighting:
+                    first_line += f" | lighting: {lighting}"
+                lines.append(first_line)
+            sets_section = "\n".join(lines) + "\n"
+
         user = f"""Break this screenplay scene into a shot list.
 
 Scene ID: {scene_id}
@@ -687,6 +848,7 @@ Location: {json.dumps(location, indent=2)}
 
 {char_visual_section}
 
+{sets_section}
 Lighting rules: {json.dumps(lighting_rules, indent=2)}
 Palette: {json.dumps(palette, indent=2)}
 {beat_section}
@@ -704,10 +866,11 @@ Return COMPACT JSON (no extra whitespace, keep fields short):
       "framing": "<full_shot|medium_shot|close_up|extreme_close_up>",
       "lens_mm_equiv": <number>,
       "duration_sec": <number>,
+      "set_id": "<one of the AVAILABLE SETS set_ids — required when sets are provided>",
       "characters_in_frame": ["<character_ids>"],
       "dialogue_lines_covered": ["<brief line refs>"],
       "composition_notes": "<brief blocking note>",
-      "storyboard_prompt": "<scene action using character NAMES — describe action, setting, mood, lighting — do NOT describe character appearance>"
+      "storyboard_prompt": "<ACTION ONLY using character NAMES — describe blocking, emotion, mood — do NOT describe character appearance, do NOT redescribe set architecture/lighting/palette>"
     }}
   ]
 }}
@@ -716,11 +879,13 @@ REMINDER:
 - NEVER create title cards or text-on-screen shots. Shot 1 = first visual action.
 - storyboard_prompt must use character NAMES — never physical descriptions
 - storyboard_prompt must NEVER describe text, titles, lettering, or words appearing on screen
+- storyboard_prompt must NOT redescribe set details (architecture, lighting, palette) — set_id handles that
 - Cover EVERY beat — dialogue AND action. No beat left unshot.
 - ONE shot per dialogue beat. CONT'D beats MUST get different angles. Speaker always visible.
 - Action beats: 1 shot each, tight. Don't inflate stage directions into multiple shots.
 - Target ASL 4-5 sec. No shot under 2s or over 6s. Stay within the SHOT BUDGET.
-- characters_in_frame: only who is VISIBLE (speaker for dialogue, nobody for pure establishing)"""
+- characters_in_frame: only who is VISIBLE (speaker for dialogue, nobody for pure establishing)
+- set_id MUST match one of the AVAILABLE SETS above. Group consecutive shots under the same set."""
 
         result = self._call_json(system, user, max_tokens=16000)
         result["_cost_usd"] = self._estimate_cost(user, str(result))

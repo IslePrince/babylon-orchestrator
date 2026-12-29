@@ -738,14 +738,17 @@ def train_character_lora_async(slug: str, character_id: str,
 @mcp.tool()
 def run_cinematographer(slug: str, chapter_id: str,
                        scene_id: Optional[str] = None,
-                       dry_run: bool = False) -> dict:
-    """Break an approved screenplay into cinematic shots with camera
-    direction, framing, lens, composition, and dialogue
-    assignments. Typically 2-5 minutes per chapter."""
+                       dry_run: bool = False,
+                       preview: bool = False) -> dict:
+    """Break an approved screenplay into shots, story first: scene
+    intent and check, then a reason, framing, lens, move and dialogue
+    for each shot. preview=True writes the plan as
+    chapters/<id>/shot_plan_preview.* and leaves existing shots alone."""
     from stages.pipeline import CinematographerStage
     proj = _load_project(slug)
     return CinematographerStage(proj).run(
         chapter_id=chapter_id, scene_id=scene_id, dry_run=dry_run,
+        preview=preview,
     )
 
 

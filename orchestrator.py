@@ -165,11 +165,25 @@ def cmd_run(project, args):
                 character_id=char, dry_run=dry_run
             )
 
+        elif stage_name == "set-designer":
+            from stages.set_designer import SetDesignerStage
+            if not chapter:
+                print("  [FAIL] --chapter required")
+                sys.exit(1)
+            force = getattr(args, 'force', False)
+            SetDesignerStage(project).run(chapter, dry_run=dry_run, force=force)
+
         elif stage_name == "cinematographer":
             if not chapter:
                 print("  [FAIL] --chapter required")
                 sys.exit(1)
-            CinematographerStage(project).run(chapter, scene_id=scene, dry_run=dry_run)
+            if getattr(args, 'apply_preview', False):
+                r = CinematographerStage(project).apply_preview(chapter, scene)
+                print(f"  [OK] {r['shots']} shots now in {chapter}")
+                return
+            CinematographerStage(project).run(
+                chapter, scene_id=scene, dry_run=dry_run,
+                preview=getattr(args, 'preview', False))
 
         elif stage_name == "storyboard":
             if not chapter:
@@ -265,6 +279,7 @@ def main():
         "stage",
         choices=["ingest", "screenplay", "characters", "character-sheets", "lora-train",
                  "voice-recording",
+                 "set-designer",
                  "cinematographer", "storyboard",
                  "sound-fx", "audio-score", "assets",
                  "meshes", "bg-characters", "animate", "ue5-notes"]
@@ -275,6 +290,10 @@ def main():
     p_run.add_argument("--batch", help="Batch ID (meshes stage)")
     p_run.add_argument("--source", help="Source text file (ingest only)")
     p_run.add_argument("--dry-run", action="store_true", help="Estimate costs only")
+    p_run.add_argument("--preview", action="store_true",
+                       help="Cinematographer: write the plan only, leave existing shots alone")
+    p_run.add_argument("--apply-preview", action="store_true",
+                       help="Cinematographer: make the saved preview the shot list (free)")
     p_run.add_argument("--force", action="store_true", help="Regenerate even if output exists")
 
     # approve-gate

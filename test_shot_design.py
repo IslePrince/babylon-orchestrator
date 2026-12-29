@@ -44,6 +44,17 @@ sd.time_beats(beats, [rec])
 assert [p["id"] for p in beats[3]["pieces"]] == ["4.1", "4.2"]
 assert beats[3]["pieces"][-1]["end"] == 6.0
 
+# With word timings the cut falls in the pause, and the real length wins.
+exact = sd.parse_beats(SCENE)
+words = [("Come", .1, .3), ("home.", .4, .8), ("The", 2.0, 2.1),
+         ("bread", 2.2, 2.5), ("is", 2.6, 2.7), ("gone.", 2.8, 3.2)]
+left = sd.time_beats(exact, [rec], lambda r: {
+    "duration_sec": 3.5,
+    "words": [{"word": w, "start": a, "end": z} for w, a, z in words]})
+assert [(p["start"], p["end"]) for p in exact[3]["pieces"]] == [
+    (0.0, 1.92), (1.92, 3.5)]
+assert left == ["beat 5"]
+
 good = {"left_out": [], "shots": [
     shot(beats=[2], silent_seconds=3, size="WS"),
     shot(beats=[3], silent_seconds=2),
