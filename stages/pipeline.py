@@ -858,6 +858,10 @@ class CinematographerStage(PipelineStage):
                     on_cost=_record, notes=notes)
                 total_cost += sum(spent)
                 shots = plan["shots"] = shot_design.finish(plan, beats)
+                before = len(spent)
+                plan["problems"] += shot_design.compose_scene(
+                    claude.client, plan, sets, on_cost=_record, notes=notes)
+                total_cost += sum(spent[before:])
                 print(f"  [OK] {len(shots)} shots for {sid}, "
                       f"{len(plan['problems'])} open problems")
                 for problem in plan["problems"]:
@@ -1342,6 +1346,49 @@ class CinematographerStage(PipelineStage):
         chapter["production"]["total_shots"] = len(plan["shots"])
         self.project.save_chapter(chapter_id, chapter)
         return {"status": "applied", "shots": len(plan["shots"])}
+
+    def compose(self, chapter_id: str, scene_id: str = None,
+                dry_run: bool = False) -> dict:
+        """Compose the frames of a finished shot list. Only story.compose
+        changes in the shot files; words, timing and images stay."""
+        scene_id = scene_id or f"{chapter_id}_sc01"
+        suffix = "" if scene_id == f"{chapter_id}_sc01" else f"_{scene_id}"
+        plan = self.project._load(self.project._path(
+            "chapters", chapter_id, f"shot_plan{suffix}.json"))
+        estimated = round(0.10 + len(plan["shots"]) * 0.006, 2)
+        print(f"  {len(plan['shots'])} shots, estimated ${estimated:.2f}")
+        if dry_run:
+            return {"status": "dry_run", "cost": estimated}
+        self.costs.check_budget("claude", estimated)
+        notes_path = self.project._path("chapters", chapter_id,
+                                        "director_notes.md")
+        spent = []
+
+        def _record(usd, what):
+            spent.append(usd)
+            self.costs.record("claude", usd, "cinematographer",
+                              f"Shot design {scene_id}: {what}",
+                              entity_id=chapter_id)
+
+        with ClaudeClient() as claude:
+            bad = shot_design.compose_scene(
+                claude.client, plan,
+                self.project.load_sets(chapter_id).get("sets", []),
+                on_cost=_record,
+                notes=(notes_path.read_text(encoding="utf-8")
+                       if notes_path.exists() else ""))
+        self._save_plan(chapter_id, scene_id, plan, preview=False)
+        for s in plan["shots"]:
+            path = self.project._path(
+                "chapters", chapter_id, "shots",
+                f"{scene_id}_sh{s['shot_number']:03d}", "shot.json")
+            shot = self.project._load(path)
+            shot["story"]["compose"] = s["story"].get("compose", {})
+            self.project._save(path, shot)
+        for problem in bad:
+            print(f"    [WARN] {problem}")
+        return {"status": "composed", "shots": len(plan["shots"]),
+                "problems": bad, "cost": sum(spent)}
 
     def _save_plan(self, chapter_id: str, scene_id: str, plan: dict,
                    preview: bool):

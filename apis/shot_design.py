@@ -325,9 +325,9 @@ def estimate_cost(beats: list) -> float:
     return round(0.05 + pieces * 400 / 1e6 * PRICE_OUT, 2)
 
 
-def _ask(client, user: str, fmt: dict) -> tuple:
+def _ask(client, user: str, fmt: dict, system: str = SYSTEM) -> tuple:
     with client.messages.stream(
-        model=MODEL, max_tokens=64000, system=SYSTEM,
+        model=MODEL, max_tokens=64000, system=system,
         messages=[{"role": "user", "content": user}],
         output_config={"effort": "medium",
                        "format": {"type": "json_schema", "schema": fmt}},
@@ -501,7 +501,184 @@ def finish(plan: dict, beats: list) -> list:
     return out
 
 
+# ── Composition ───────────────────────────────────────────────
+# Second pass, after the shots exist: what is in the frame and where.
+# Method: contactswipe-marketing talks/shotlist/COMPOSITION.md.
+
+PLACES = ["LEFT_THIRD", "RIGHT_THIRD", "CENTRE", "FILL", "EDGE", "DIAGONAL"]
+TOOLS = ["CLEAN", "LINES", "CHAOS", "EMPTY_SPACE", "HEADROOM", "SHORT_SIDE",
+         "SYMMETRY", "OFF_BALANCE", "FRAME", "FOREGROUND", "DEPTH", "FOCUS",
+         "COLOUR", "LIT", "SILHOUETTE"]
+RULE_BREAKERS = {"CENTRE", "EDGE", "CHAOS", "HEADROOM", "SHORT_SIDE",
+                 "OFF_BALANCE"}
+
+COMPOSE_SYSTEM = """You are the cinematographer. The shot list is finished: story, order, words, size and angle are fixed. Compose every frame: what is in it, where, and what the empty part means.
+
+FOR EACH SHOT, IN THIS ORDER
+- focal: the one thing the eye lands on first. A person's eyes, a purse, a gap in a crowd.
+- place: LEFT_THIRD, RIGHT_THIRD, CENTRE (authority, verdict, plain truth), FILL, EDGE (pushed out, cut off), DIAGONAL (two points balanced).
+- tools: one or two that pull the eye there. CLEAN (all else removed or blurred), LINES (walls, beams, streets lead to it), CHAOS (tangled lines), EMPTY_SPACE (alone, small), HEADROOM (far too much above: insignificant), SHORT_SIDE (face close to the edge it looks at, empty behind: trapped), SYMMETRY (order, equals), OFF_BALANCE (unease), FRAME (door, posts, bodies around it: held in, watched), FOREGROUND (something soft near the camera), DEPTH (story at two distances), FOCUS (sharp against soft), COLOUR (the only thing of its colour), LIT (bright on dark), SILHOUETTE (dark on bright).
+- layers: foreground / middle / background, using things that are really on the set or in the scene. Say what is directly behind the head.
+- light: what is brightest and what is dark. The brightest patch should be the focal point or a plain field behind its outline, never an empty wall or door beside it.
+- compose_why: what this frame makes us feel that a plain one would not. Required for CENTRE, EDGE, CHAOS, HEADROOM, SHORT_SIDE and OFF_BALANCE; otherwise one short clause.
+- picture: 40-80 words an image model can follow. Positions in the picture ("his head in the left third, the right half empty dark workshop"), size of the face as a fraction of the frame height, the soft foreground object and its corner, what is behind and how far away, what is bright and what is dark. No film theory words, no clothing or faces: those come from the portraits.
+- setup: a short name for the camera position, such as B1, K2, W1.
+
+TALKING SHOTS
+Choose by what the person feels at that moment:
+at ease: open space ahead, far soft background, something soft in the near corner. Performing: looser, hands visible, brightest busiest background. Ashamed or cornered: little room ahead, emptiness behind, or a dark post closing the side they face. Small: eyes low, empty wall or sky pressing above. Alone with a thought: face lit, the rest falls dark. Watched: seen past something soft. Plain truth: centred, still, clean; once or twice in the scene. Realising: the same set-up as before, tighter, background gone quiet. Joined: the other's shoulder or hand stays in the edge. Free: first open sky or far distance behind that face.
+
+ACROSS THE SCENE
+- Same feeling, same setup. New setup only when the thought or the feeling turns. A setup keeps its size, place and set.
+- Let the frames travel with the story from first to last. Save centre, black and filled frames for the turn.
+- Shots that echo each other (dream and waking, empty purse and full, the closing image) share place and tools; name the earlier shot in `matches`, otherwise 0.
+- People keep their side of the screen, as given in the blocking.
+
+LIMITS
+- Where the mouth is visible: face at least one sixth of the frame height, mouth lit and uncovered, no SILHOUETTE.
+- Size and angle stay as listed. Compose inside them.
+- No lettering anywhere."""
+
+
+def compose_schema() -> dict:
+    s = {"type": "string"}
+    f = {"n": {"type": "integer"}, "setup": s, "focal": s,
+         "place": {"type": "string", "enum": PLACES},
+         "tools": {"type": "array",
+                   "items": {"type": "string", "enum": TOOLS}},
+         "layers": s, "light": s, "compose_why": s, "picture": s,
+         "matches": {"type": "integer"}}
+    return {"type": "object", "required": ["travel", "frames"],
+            "additionalProperties": False,
+            "properties": {"travel": s, "frames": {
+                "type": "array",
+                "items": {"type": "object", "properties": f,
+                          "required": list(f),
+                          "additionalProperties": False}}}}
+
+
+def check_frames(frames: list, shots: list) -> list:
+    """Problems in a composition pass. shots are finished shots."""
+    bad = []
+    want = [s["shot_number"] for s in shots]
+    got = [f["n"] for f in frames]
+    if sorted(got) != sorted(want):
+        bad.append(f"frames missing for shots {sorted(set(want) - set(got))}, "
+                   f"unknown or repeated {sorted(n for n in set(got) if n not in want or got.count(n) > 1)}")
+    by_n = {f["n"]: f for f in frames}
+    setups = {}
+    for s in shots:
+        f = by_n.get(s["shot_number"])
+        if not f:
+            continue
+        at, st = f"shot {f['n']} ({s['label']})", s["story"]
+        for k in ("setup", "focal", "layers", "light", "picture"):
+            if not f[k].strip():
+                bad.append(f"{at}: `{k}` is empty")
+        if not 1 <= len(f["tools"]) <= 2:
+            bad.append(f"{at}: {len(f['tools'])} tools; use one or two")
+        broken = RULE_BREAKERS & {f["place"], *f["tools"]}
+        if broken and len(f["compose_why"].split()) < 5:
+            bad.append(f"{at}: {', '.join(sorted(broken))} without a real "
+                       f"compose_why")
+        if st["mouth_visible"] and "SILHOUETTE" in f["tools"]:
+            bad.append(f"{at}: silhouette while the mouth is visible")
+        m = by_n.get(f["matches"])
+        if f["matches"] and (not m or f["matches"] == f["n"]):
+            bad.append(f"{at}: matches shot {f['matches']}, which is not "
+                       f"another shot")
+        elif m and (m["place"], set(m["tools"])) != (f["place"],
+                                                     set(f["tools"])):
+            bad.append(f"{at}: matches shot {f['matches']} but place or tools "
+                       f"differ")
+        key = (st["size"], f["place"], s["set_id"])
+        first = setups.setdefault(f["setup"], (f["n"], key))
+        if first[1] != key:
+            bad.append(f"{at}: setup {f['setup']} was {first[1]} in shot "
+                       f"{first[0]}, now {key}; same setup means same size, "
+                       f"place and set")
+    return bad
+
+
+def compose_scene(client, plan: dict, sets: list, on_cost=None,
+                  notes: str = "", max_fixes: int = 2) -> list:
+    """Add story.compose to every finished shot. Returns open problems."""
+    shots = plan["shots"]
+    rows = [{"n": s["shot_number"], "label": s["label"], "set": s["set_id"],
+             "seconds": s["duration_sec"], "lens_mm": s["lens_mm_equiv"],
+             **{k: s["story"][k] for k in ("size", "angle", "move", "why",
+                                           "angle_why", "link",
+                                           "mouth_visible")},
+             "people": s["characters_in_frame"],
+             "blocking": s["composition_notes"],
+             "action": s["storyboard_prompt"],
+             "heard": " ".join(s["dialogue_lines_covered"])} for s in shots]
+    brief = f"""<scene_intent>
+{plan['intent']}
+</scene_intent>
+
+<sets>
+{json.dumps([{k: x.get(k) for k in ('set_id', 'description', 'lighting', 'architecture', 'props_present')} for x in sets], ensure_ascii=False)}
+</sets>
+
+<director_notes>
+{notes.strip() or 'none'}
+</director_notes>
+
+<shots>
+{chr(10).join(json.dumps(r, ensure_ascii=False) for r in rows)}
+</shots>
+
+Compose all {len(shots)} shots. In `travel`, say in two sentences how the frames change from the first shot to the last."""
+    out, cost = _ask(client, brief, compose_schema(), COMPOSE_SYSTEM)
+    if on_cost:
+        on_cost(cost, "composition")
+    frames, bad = out["frames"], check_frames(out["frames"], shots)
+    for n in range(1, max_fixes + 1):
+        if not bad:
+            break
+        print(f"  [CHECK] {len(bad)} composition problems, correction {n}")
+        fix, cost = _ask(client, f"""{brief}
+
+<composed>
+{json.dumps(frames, ensure_ascii=False)}
+</composed>
+
+<problems>
+{chr(10).join("- " + x for x in bad)}
+</problems>
+
+Everything else is finished. Return only the frames that must change to clear these problems.""",
+                         compose_schema(), COMPOSE_SYSTEM)
+        if on_cost:
+            on_cost(cost, f"composition correction {n}")
+        merged = {f["n"]: f for f in frames}
+        merged.update({f["n"]: f for f in fix["frames"]})
+        better = list(merged.values())
+        left = check_frames(better, shots)
+        if len(left) >= len(bad):
+            print("  [CHECK] no improvement, stopping")
+            break
+        frames, bad = better, left
+    by_n = {f["n"]: f for f in frames}
+    for s in shots:
+        f = by_n.get(s["shot_number"])
+        if f:
+            s["story"]["compose"] = {k: v for k, v in f.items() if k != "n"}
+    plan["travel"] = out["travel"]
+    return bad
+
+
 # ── Readable exports ──────────────────────────────────────────
+
+def _composed(story: dict) -> str:
+    c = story.get("compose")
+    if not c:
+        return ""
+    return (f"[{c['setup']}] {c['focal']}. {c['place']}, "
+            f"{' + '.join(c['tools'])}. {c['layers']} Light: {c['light']} "
+            f"{c['compose_why']}").strip()
+
 
 def _notes(story: dict) -> str:
     return "; ".join(f"{name}: {story[k]}" for k, name in (
@@ -516,14 +693,16 @@ def to_markdown(plan: dict, title: str) -> str:
     L = [f"# Shot list: {title}", "",
          f"**What the scene is doing:** {plan['intent']}", "",
          f"{len(plan['shots'])} shots, {int(total // 60)}:{int(total % 60):02d}.",
+         *(["", f"**How the frames travel:** {plan['travel']}"]
+           if plan.get("travel") else []),
          "", "## Scene check", ""]
     L += [f"- **{k}**: {v}" for k, v in plan["scene_check"].items()]
     if plan["script_notes"]:
         L += ["", "**Wording worth raising:**"]
         L += [f"- {x}" for x in plan["script_notes"]]
     L += ["", "## Shots", "",
-          "| # | At | Frame | What we see | We hear | Why | Notes |",
-          "|---|---|---|---|---|---|---|"]
+          "| # | At | Frame | What we see | Composition | We hear | Why | Notes |",
+          "|---|---|---|---|---|---|---|---|"]
     t = 0.0
     for s in plan["shots"]:
         st = s["story"]
@@ -531,8 +710,8 @@ def to_markdown(plan: dict, title: str) -> str:
             s["shot_number"],
             f"{int(t // 60)}:{int(t % 60):02d} ({s['duration_sec']:.1f}s)",
             f"{st['size']} {st['angle']} {st['move']}",
-            s["storyboard_prompt"], " / ".join(s["dialogue_lines_covered"]),
-            st["why"], _notes(st))) + " |")
+            s["storyboard_prompt"], _composed(st),
+            " / ".join(s["dialogue_lines_covered"]), st["why"], _notes(st))) + " |")
         t += s["duration_sec"]
     if plan["left_out"]:
         L += ["", "**Left out on purpose:**"]
@@ -547,11 +726,12 @@ def to_csv(plan: dict, scene: str) -> str:
     w = csv.writer(buf, lineterminator="\n")
     w.writerow(["Scene #", "Shot #", "Location", "Shot Size", "Angle",
                 "Description", "Page #", "Lens", "NOTES", "Why (story)",
-                "Move", "Seconds", "Speech"])
+                "Move", "Seconds", "Speech", "Composition"])
     for s in plan["shots"]:
         st = s["story"]
         w.writerow([scene, s["shot_number"], s["set_id"], st["size"],
                     st["angle"], s["storyboard_prompt"], "",
                     s["lens_mm_equiv"], _notes(st), st["why"], st["move"],
-                    s["duration_sec"], " / ".join(s["dialogue_lines_covered"])])
+                    s["duration_sec"], " / ".join(s["dialogue_lines_covered"]),
+                    _composed(st)])
     return buf.getvalue()

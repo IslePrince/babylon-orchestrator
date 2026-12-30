@@ -110,7 +110,7 @@ bad.update(intent="", scene_check={}, script_notes=[])
 calls = []
 
 
-def fake_ask(client, user, fmt):
+def fake_ask(client, user, fmt, system=None):
     calls.append(1)
     return (copy.deepcopy(bad) if len(calls) == 1
             else {"edits": [], "left_out": []}), 0.0
@@ -120,3 +120,50 @@ sd._ask = fake_ask
 plan = sd.design_scene(None, beats, CAST, [], {})
 assert len(calls) == 2 and len(plan["problems"]) == 1
 print("shot_design: call guards passed")
+
+
+# Composition pass.
+def frame(n, **kw):
+    return {"n": n, "setup": f"S{n}", "focal": "eyes", "place": "LEFT_THIRD",
+            "tools": ["CLEAN"], "layers": "post, man, street",
+            "light": "face", "compose_why": "", "picture": "p",
+            "matches": 0, **kw}
+
+
+def frames_break(expect, *changes):
+    fs = [frame(s["shot_number"]) for s in done]
+    for i, kw in changes:
+        fs[i].update(kw)
+    found = sd.check_frames(fs, done)
+    assert any(expect in f for f in found), (expect, found)
+
+
+assert sd.check_frames([frame(s["shot_number"]) for s in done], done) == []
+frames_break("frames missing", (0, {"n": 99}))
+frames_break("is empty", (0, {"focal": " "}))
+frames_break("use one or two", (0, {"tools": []}))
+frames_break("without a real", (1, {"place": "CENTRE"}))
+frames_break("silhouette", (2, {"tools": ["SILHOUETTE"]}))
+frames_break("not another shot", (1, {"matches": 2}))
+frames_break("tools differ", (1, {"matches": 1, "tools": ["LIT"]}))
+frames_break("same setup means", (1, {"setup": "S1"}))
+sent = []
+
+
+def fake_compose(client, user, fmt, system=None):
+    sent.append(system)
+    fs = [frame(s["shot_number"]) for s in done]
+    if len(sent) == 1:
+        fs[0]["tools"] = []
+        return {"travel": "t", "frames": fs}, 0.0
+    return {"travel": "", "frames": fs[:1]}, 0.0
+
+
+sd._ask = fake_compose
+comp = {"intent": "i", "scene_check": {}, "script_notes": [], "left_out": [],
+        "shots": copy.deepcopy(done)}
+assert sd.compose_scene(None, comp, []) == []
+assert sent == [sd.COMPOSE_SYSTEM] * 2 and comp["travel"] == "t"
+assert all(s["story"]["compose"]["focal"] == "eyes" for s in comp["shots"])
+assert "[S1] eyes" in sd.to_markdown(comp, "x") and "[S1]" in sd.to_csv(comp, "x")
+print("shot_design: composition checks passed")

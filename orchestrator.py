@@ -181,6 +181,11 @@ def cmd_run(project, args):
                 r = CinematographerStage(project).apply_preview(chapter, scene)
                 print(f"  [OK] {r['shots']} shots now in {chapter}")
                 return
+            if getattr(args, 'compose', False):
+                r = CinematographerStage(project).compose(
+                    chapter, scene, dry_run=dry_run)
+                print(f"  [OK] {r['status']}, ${r['cost']:.2f}")
+                return
             CinematographerStage(project).run(
                 chapter, scene_id=scene, dry_run=dry_run,
                 preview=getattr(args, 'preview', False))
@@ -292,6 +297,8 @@ def main():
     p_run.add_argument("--dry-run", action="store_true", help="Estimate costs only")
     p_run.add_argument("--preview", action="store_true",
                        help="Cinematographer: write the plan only, leave existing shots alone")
+    p_run.add_argument("--compose", action="store_true",
+                       help="Cinematographer: compose the frames of the current shot list")
     p_run.add_argument("--apply-preview", action="store_true",
                        help="Cinematographer: make the saved preview the shot list (free)")
     p_run.add_argument("--force", action="store_true", help="Regenerate even if output exists")
